@@ -135,9 +135,6 @@ public sealed unsafe class ZenzEngine : IDisposable
         GC.KeepAlive(this);
     }
 
-    public void SetCancellationToken(CancellationToken token)
-        => SetAbortCallback(token.CanBeCanceled ? () => token.IsCancellationRequested : null);
-
     public string Convert(string reading, ZenzContext? context = null, int maxTokens = 96)
     {
         ArgumentNullException.ThrowIfNull(reading);
