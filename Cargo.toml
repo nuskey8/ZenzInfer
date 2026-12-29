@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "zenzinfer"
+version = "0.1.0"
+edition = "2024"
+description = "Rust bindings for the Zenz v3 GGUF inference engine for Japanese input methods"
+license = "MIT"
+repository = "https://github.com/nuskey8/ZenzInfer"
+keywords = ["zenz", "ime", "japanese", "gguf", "inference"]
+categories = ["api-bindings", "text-processing"]
+links = "zenzinfer"
+build = "bindings/rust/build.rs"
+include = [
+    "/bindings/rust/build.rs",
+    "/bindings/rust/src/**",
+    "/bindings/rust/tests/**",
+    "/build.zig",
+    "/build.zig.zon",
+    "/src/*.zig",
+    "/include/zenzinfer.h",
+    "/LICENSE",
+    "/README.md",
+]
+
+[lib]
+path = "bindings/rust/src/lib.rs"
+
+[[test]]
+name = "engine"
+path = "bindings/rust/tests/engine.rs"

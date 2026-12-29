@@ -6,3 +6,5 @@
 /artifacts/
 /.nuget/
 /.cache/
+/bindings/rust/target/
+/target/
