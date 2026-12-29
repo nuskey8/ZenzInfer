@@ -413,17 +413,21 @@ noinline fn prefill(
     }
 }
 
+inline fn dotBlockVec(comptime five: bool, block_ptr: [*]const u8, x: *const Activation, sc: Scales5) Vec4i {
+    var acc: Vec4i = @splat(0);
+    inline for (0..if (five) 2 else 4) |i| {
+        const scales: Vec4i = if (five)
+            loadUnaligned(Vec4i16, sc.s[i * 4 ..].ptr)
+        else
+            loadUnaligned(@Vector(4, i8), block_ptr + 192 + i * 4);
+        acc += dotGroup(five, i * (if (five) 8 else 4), block_ptr, x) * scales;
+    }
+    return acc;
+}
+
 inline fn dotBlock(comptime five: bool, block_ptr: [*]const u8, x: *const Activation, sc: Scales5) i32 {
     if (dotprod) {
-        var acc: Vec4i = @splat(0);
-        inline for (0..if (five) 2 else 4) |i| {
-            const scales: Vec4i = if (five)
-                loadUnaligned(Vec4i16, sc.s[i * 4 ..].ptr)
-            else
-                loadUnaligned(@Vector(4, i8), block_ptr + 192 + i * 4);
-            acc += dotGroup(five, i * (if (five) 8 else 4), block_ptr, x) * scales;
-        }
-        return @reduce(.Add, acc);
+        return @reduce(.Add, dotBlockVec(five, block_ptr, x, sc));
     }
 
     if (avx2) {
@@ -540,28 +544,32 @@ noinline fn rows1x4(
 
         for (0..stride) |b| {
             const act = &x[b];
-            const pair_sums: @Vector(8, i32) = if (five) @as(@Vector(8, i16), act.pair_sums) else undefined;
-            var dots: [4]i32 = undefined;
-            var subs: [4]i32 = undefined;
-            var ds: [4]f16 = undefined;
-            var dmins: [4]f16 = undefined;
+            const pair_lo: Vec4i = if (five) @as(Vec4i16, act.pair_sums[0..4].*) else undefined;
+            const pair_hi: Vec4i = if (five) @as(Vec4i16, act.pair_sums[4..8].*) else undefined;
+            var dot_vecs: [4]Vec4i = undefined;
+            var sub_vecs: [4]Vec4i = undefined;
+            var ds: @Vector(4, f16) = undefined;
+            var dmins: @Vector(4, f16) = undefined;
 
-            for (0..4) |j| {
+            inline for (0..4) |j| {
                 const bp = w_ptrs[j];
                 w_ptrs[j] = bp + block_bytes;
                 const sc = if (five) scales5(bp) else undefined;
                 ds[j] = loadUnaligned(f16, bp + (if (five) 0 else 208));
-                dots[j] = dotBlock(five, bp, act, sc);
+                dot_vecs[j] = dotBlockVec(five, bp, act, sc);
                 if (five) {
                     dmins[j] = loadUnaligned(f16, bp + 2);
-                    const m_vec: @Vector(8, i32) = @as(@Vector(8, i16), sc.m);
-                    subs[j] = @reduce(.Add, m_vec * pair_sums);
+                    const m_lo: Vec4i = @as(Vec4i16, sc.m[0..4].*);
+                    const m_hi: Vec4i = @as(Vec4i16, sc.m[4..8].*);
+                    sub_vecs[j] = m_lo * pair_lo + m_hi * pair_hi;
                 }
             }
 
-            var v = @as(Vec4f, @floatCast(@as(@Vector(4, f16), ds))) * @as(Vec4f, @floatFromInt(@as(Vec4i, dots)));
+            const dots = pairwiseAdd(pairwiseAdd(dot_vecs[0], dot_vecs[1]), pairwiseAdd(dot_vecs[2], dot_vecs[3]));
+            var v = @as(Vec4f, @floatCast(ds)) * @as(Vec4f, @floatFromInt(dots));
             if (five) {
-                v = @mulAdd(Vec4f, -@as(Vec4f, @floatCast(@as(@Vector(4, f16), dmins))), @floatFromInt(@as(Vec4i, subs)), v);
+                const subs = pairwiseAdd(pairwiseAdd(sub_vecs[0], sub_vecs[1]), pairwiseAdd(sub_vecs[2], sub_vecs[3]));
+                v = @mulAdd(Vec4f, -@as(Vec4f, @floatCast(dmins)), @floatFromInt(subs), v);
             }
             acc_f = @mulAdd(Vec4f, v, splat4(act.scale), acc_f);
         }
