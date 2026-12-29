@@ -4,9 +4,9 @@ A fast inference engine specialized for zenz-v3.2/3.5 (a neural language model f
 
 ## 概要
 
-ZenzInferは日本語IME向けモデル、zenzに特化した推論エンジンです。zenz-v3.2/3.5系のモデルと日本語IME向けのユースケースに最適化されており、llama.cppに比べて1.7〜3.0倍ほど高速に動作します。また、メモリ消費も少なくなるように設計されています。
+ZenzInferは日本語IME向けモデル、zenzに特化した推論エンジンです。zenz-v3.2/3.5系のモデルと日本語IME向けのユースケースに最適化されており、llama.cppに比べて1.7〜7.0倍ほど高速に動作します。また、メモリ消費も少なくなるように設計されています。
 
-推論エンジン本体はゼロ依存のZigで実装されているほか、C APIやSwift/C#向けのバインディングを提供しています。
+推論エンジン本体はゼロ依存のZigで実装されているほか、C APIやSwift/C#/Rust向けのバインディングを提供しています。
 
 ## 対応モデル
 
@@ -47,13 +47,13 @@ pub fn main(init: std.process.Init) !void {
     const e = try zenz.Engine.create(init.gpa, init.io, "models/zenz.gguf", 4, 256);
     defer e.destroy();
 
-    _ = try e.convert("きょうはいいてんきで", "", 96);
-    const text = try e.convert("きょうはいいてんきです", "", 96);
+    _ = try e.convert("きょうはいいてんきで", .{}, 96);
+    const text = try e.convert("きょうはいいてんきです", .{}, 96);
     std.debug.print("{s}\n", .{text});
     e.reset();
 
     var scores: [3]zenz.Score = undefined;
-    try e.score("はし", &.{ "端", "箸", "橋" }, "川に架かる", &scores);
+    try e.score("はし", &.{ "端", "箸", "橋" }, .{ .before = "川に架かる" }, &scores);
     std.debug.print("橋 {d}\n", .{scores[2].log_probability});
 }
 ```
@@ -80,9 +80,11 @@ int main(void) {
     if (!err) {
         puts(text);
         zenz_reset(e);
+
         const char *words[] = {"端", "箸", "橋"};
         zenz_score_t scores[3];
-        err = zenz_score(e, "はし", "川に架かる", words, 3, scores);
+        zenz_context_t score_ctx = { .before = "川に架かる" };
+        err = zenz_score(e, "はし", &score_ctx, words, 3, scores);
         if (!err) printf("橋 %f\n", scores[2].log_probability);
     }
     if (err) fprintf(stderr, "%s\n", err);
@@ -99,7 +101,7 @@ int main(void) {
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/nuskey8/ZenzInfer.git", from: "0.1.0"),
+    .package(url: "https://github.com/nuskey8/ZenzInfer.git", from: "0.2.0"),
 ],
 targets: [
     .target(
@@ -119,6 +121,10 @@ import ZenzInfer
 let engine = try ZenzEngine(modelPath: "models/zenz.gguf", threads: 4, context: 256)
 let text = try engine.convert(reading: "きょうはいいてんきです")
 print(text) // 今日はいい天気です
+
+let ctx = ZenzContext(before: "川に", after: "を渡る")
+let withContext = try engine.convert(reading: "はし", context: ctx)
+print(withContext) // 橋
 ```
 
 ## C#
@@ -141,8 +147,39 @@ Console.WriteLine(text); // 今日はいい天気です
 
 engine.Reset();
 
-ZenzScore[] scores = engine.Score("はし", ["端", "箸", "橋"], before: "川に架かる");
+var ctx = new ZenzContext(Before: "川に架かる");
+ZenzScore[] scores = engine.Score("はし", ["端", "箸", "橋"], context: ctx);
 Console.WriteLine(scores[2].LogProbability);
+```
+
+## Rust
+
+### インストール
+
+ネイティブライブラリのビルドに Zig が必要です。
+
+```sh
+cargo add zenzinfer
+```
+
+### サンプルコード
+
+```rust
+use zenzinfer::{Context, Engine, Error};
+
+fn main() -> Result<(), Error> {
+    let mut engine = Engine::open("models/zenz.gguf", 4, 256)?;
+
+    let text = engine.convert("きょうはいいてんきです", None, 96)?;
+    println!("{text}"); // 今日はいい天気です
+
+    engine.reset();
+
+    let ctx = Context::before("川に架かる");
+    let scores = engine.score("はし", &["端", "箸", "橋"], Some(&ctx))?;
+    println!("橋 {}", scores[2].log_probability);
+    Ok(())
+}
 ```
 
 ## ベンチマーク
@@ -169,37 +206,37 @@ just bench
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |   1.26 ms |   3.94 ms |      3.12x |
-| `Keystroke`     |   0.33 ms |   2.21 ms |      6.63x |
-| `Mixed`         |   0.36 ms |   1.59 ms |      4.41x |
-| `Verify9`       |   0.58 ms |   1.52 ms |      2.61x |
-| `ConvertLong`   |   3.95 ms |  12.92 ms |      3.27x |
-| `KeystrokeLong` |   0.54 ms |   3.60 ms |      6.70x |
-| `Rank4`         |   0.42 ms |   1.77 ms |      4.18x |
+| `ConvertCold`   |   1.06 ms |   3.50 ms |      3.31x |
+| `Keystroke`     |   0.27 ms |   1.91 ms |      7.07x |
+| `Mixed`         |   0.35 ms |   1.67 ms |      4.83x |
+| `Verify9`       |   0.55 ms |   1.57 ms |      2.87x |
+| `ConvertLong`   |   3.86 ms |  12.84 ms |      3.32x |
+| `KeystrokeLong` |   0.53 ms |   3.35 ms |      6.30x |
+| `Rank4`         |   0.39 ms |   1.73 ms |      4.41x |
 
 ### zenz-v3.2-xsmall (`Q5_K_M`)
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |   4.05 ms |   8.42 ms |      2.08x |
-| `Keystroke`     |   1.14 ms |   4.06 ms |      3.56x |
-| `Mixed`         |   1.46 ms |   3.49 ms |      2.39x |
-| `Verify9`       |   2.05 ms |   4.22 ms |      2.06x |
-| `ConvertLong`   |  19.87 ms |  32.37 ms |      1.63x |
-| `KeystrokeLong` |   2.38 ms |   6.39 ms |      2.69x |
-| `Rank4`         |   1.10 ms |   4.81 ms |      4.35x |
+| `ConvertCold`   |   4.03 ms |   7.63 ms |      1.90x |
+| `Keystroke`     |   1.14 ms |   3.56 ms |      3.12x |
+| `Mixed`         |   1.21 ms |   3.00 ms |      2.48x |
+| `Verify9`       |   1.47 ms |   3.81 ms |      2.59x |
+| `ConvertLong`   |  15.25 ms |  29.37 ms |      1.93x |
+| `KeystrokeLong` |   1.98 ms |   5.62 ms |      2.84x |
+| `Rank4`         |   1.04 ms |   3.21 ms |      3.10x |
 
 ### zenz-v3.2-small (`Q5_K_M`)
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |  20.97 ms |  30.17 ms |      1.44x |
-| `Keystroke`     |   4.50 ms |  13.20 ms |      2.93x |
-| `Mixed`         |   5.62 ms |  11.55 ms |      2.06x |
-| `Verify9`       |   6.20 ms |  14.18 ms |      2.29x |
-| `ConvertLong`   |  63.70 ms | 122.17 ms |      1.92x |
-| `KeystrokeLong` |   6.98 ms |  24.90 ms |      3.57x |
-| `Rank4`         |   3.88 ms |  13.73 ms |      3.54x |
+| `ConvertCold`   |  18.19 ms |  31.60 ms |      1.74x |
+| `Keystroke`     |   3.61 ms |  13.16 ms |      3.64x |
+| `Mixed`         |   4.23 ms |  11.28 ms |      2.66x |
+| `Verify9`       |   4.89 ms |  14.57 ms |      2.98x |
+| `ConvertLong`   |  60.26 ms | 121.47 ms |      2.02x |
+| `KeystrokeLong` |   6.56 ms |  21.60 ms |      3.29x |
+| `Rank4`         |   3.71 ms |  12.77 ms |      3.44x |
 
 ## ライセンス
 
