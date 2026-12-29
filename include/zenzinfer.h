@@ -56,6 +56,20 @@ const char *zenz_convert(
     const char **out
 );
 
+/*
+ * Same as `zenz_convert`, also returning cumulative log probability (including EOS).
+ * `ctx` and `out_log_probability` may be NULL. `*out_text` is borrowed until the next
+ * conversion or close.
+ */
+const char *zenz_convert_with_score(
+    zenz_engine *engine,
+    const char *reading,
+    const zenz_context_t *ctx,
+    size_t max_tokens,
+    const char **out_text,
+    float *out_log_probability
+);
+
 /* Supply `count` output slots matching `candidates`. `ctx` may be NULL. */
 const char *zenz_score(
     zenz_engine *engine,

@@ -45,6 +45,12 @@ impl<'a> Context<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConversionResult<'a> {
+    pub text: &'a str,
+    pub log_probability: f32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Score {
@@ -87,6 +93,14 @@ unsafe extern "C" {
         ctx: *const RawContext,
         max_tokens: usize,
         out: *mut Str,
+    ) -> Str;
+    fn zenz_convert_with_score(
+        engine: Handle,
+        reading: Str,
+        ctx: *const RawContext,
+        max_tokens: usize,
+        out_text: *mut Str,
+        out_log_probability: *mut f32,
     ) -> Str;
     fn zenz_score(
         engine: Handle,
@@ -263,6 +277,38 @@ impl Engine {
             CStr::from_ptr(out)
                 .to_str()
                 .map_err(|_| Error("InvalidUtf8"))
+        }
+    }
+
+    /// Converts a reading and also returns the cumulative log probability (including EOS).
+    pub fn convert_with_score(
+        &mut self,
+        reading: &str,
+        context: Option<&Context<'_>>,
+        max_tokens: usize,
+    ) -> Result<ConversionResult<'_>, Error> {
+        let reading = input(reading)?;
+        let owned_ctx = context.map(OwnedContext::new).transpose()?;
+        let raw_ctx = owned_ctx.as_ref().map(OwnedContext::as_raw);
+        let ctx_ptr = raw_ctx.as_ref().map_or(ptr::null(), |c| c as *const _);
+        let mut out = ptr::null();
+        let mut log_probability = 0.0f32;
+        unsafe {
+            check(zenz_convert_with_score(
+                self.handle,
+                reading.as_ptr(),
+                ctx_ptr,
+                max_tokens,
+                &mut out,
+                &mut log_probability,
+            ))?;
+            let text = CStr::from_ptr(out)
+                .to_str()
+                .map_err(|_| Error("InvalidUtf8"))?;
+            Ok(ConversionResult {
+                text,
+                log_probability,
+            })
         }
     }
 

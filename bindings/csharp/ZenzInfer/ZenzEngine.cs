@@ -18,6 +18,8 @@ public readonly record struct ZenzContext(
     string? Preference = null
 );
 
+public readonly record struct ZenzConversionResult(string Text, float LogProbability);
+
 /// Mirrors `zenz_score_t` layout directly for zero-copy scoring.
 [StructLayout(LayoutKind.Sequential)]
 public readonly record struct ZenzScore(float LogProbability, int MatchedTokens, int NextToken);
@@ -158,6 +160,38 @@ public sealed unsafe class ZenzEngine : IDisposable
                 ThrowIfError(err);
             }
             return Marshal.PtrToStringUTF8((nint)outText) ?? string.Empty;
+        }
+        finally
+        {
+            GC.KeepAlive(this);
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public ZenzConversionResult ConvertWithScore(string reading, ZenzContext? context = null, int maxTokens = 96)
+    {
+        ArgumentNullException.ThrowIfNull(reading);
+        nint handle = GetHandle();
+
+        int totalMax = GetReadingAndContextMaxBytes(reading, context);
+        byte[]? rented = totalMax > StackBytesLimit ? ArrayPool<byte>.Shared.Rent(totalMax) : null;
+        try
+        {
+            Span<byte> buf = rented is not null ? rented.AsSpan(0, totalMax) : stackalloc byte[totalMax];
+            int offset = WriteUtf8(reading, buf, 0);
+            Span<int> offsets = stackalloc int[6];
+            EncodeContext(context, buf, ref offset, offsets);
+
+            byte* outText = null;
+            float logProb = 0;
+            fixed (byte* basePtr = buf)
+            {
+                NativeZenzContext cCtx = BuildNativeContext(basePtr, context, offsets);
+                NativeZenzContext* ctxPtr = context.HasValue ? &cCtx : null;
+                byte* err = NativeMethods.zenz_convert_with_score(handle, basePtr, ctxPtr, (nuint)maxTokens, &outText, &logProb);
+                ThrowIfError(err);
+            }
+            return new ZenzConversionResult(Marshal.PtrToStringUTF8((nint)outText) ?? string.Empty, logProb);
         }
         finally
         {

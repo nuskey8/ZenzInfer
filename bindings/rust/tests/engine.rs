@@ -37,6 +37,10 @@ fn convert_reset_and_score() -> Result<(), Error> {
     assert_eq!(scores[2].matched_tokens, 1);
     assert_eq!(scores[2].next_token, 3);
 
+    let scored = engine.convert_with_score("はし", Some(&ctx), 96)?;
+    assert_eq!(scored.text, "橋");
+    assert!((scored.log_probability - scores[2].log_probability).abs() < 0.02);
+
     let full_ctx = Context {
         before: Some("川に"),
         after: Some("を渡る"),

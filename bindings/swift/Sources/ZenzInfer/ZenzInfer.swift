@@ -35,6 +35,16 @@ public struct ZenzContext: Equatable, Sendable {
     }
 }
 
+public struct ZenzConversionResult: Equatable, Sendable {
+    public var text: String
+    public var logProbability: Float
+
+    public init(text: String, logProbability: Float) {
+        self.text = text
+        self.logProbability = logProbability
+    }
+}
+
 @frozen
 public struct ZenzScore: Equatable, Sendable {
     // Mirrors `zenz_score_t` layout directly for zero-copy scoring.
@@ -157,6 +167,24 @@ public final class ZenzEngine {
             throw ZenzError.engine(String(cString: err))
         }
         return String(cString: out!)
+    }
+
+    public func convertWithScore(
+        reading: String,
+        context: ZenzContext? = nil,
+        maxTokens: Int = 96
+    ) throws -> ZenzConversionResult {
+        var out: UnsafePointer<CChar>?
+        var logProb: Float = 0
+        let err: UnsafePointer<CChar>? = reading.withCString { readingPtr in
+            withCContext(context) { ctxPtr in
+                zenz_convert_with_score(handle, readingPtr, ctxPtr, maxTokens, &out, &logProb)
+            }
+        }
+        if let err {
+            throw ZenzError.engine(String(cString: err))
+        }
+        return ZenzConversionResult(text: String(cString: out!), logProbability: logProb)
     }
 
     public func tokenize(_ text: String, maxTokens: Int = 256) throws -> [UInt16] {
