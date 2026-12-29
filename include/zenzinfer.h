@@ -34,6 +34,10 @@ const char *zenz_open(const char *path, size_t threads, size_t context, zenz_eng
 void zenz_close(zenz_engine *engine);
 void zenz_reset(zenz_engine *engine);
 
+/* Returns vocabulary size or context size (0 if `engine` is NULL). */
+size_t zenz_vocab_size(const zenz_engine *engine);
+size_t zenz_context_size(const zenz_engine *engine);
+
 /* `ctx` may be NULL. `*out` is borrowed until the next conversion or close. */
 const char *zenz_convert(
     zenz_engine *engine,
@@ -51,6 +55,32 @@ const char *zenz_score(
     const char *const *candidates,
     size_t count,
     zenz_score_t *out
+);
+
+/* Low-level tokenizer and logit evaluation APIs. */
+const char *zenz_tokenize(
+    const zenz_engine *engine,
+    const char *text,
+    uint16_t *out_tokens,
+    size_t max_tokens,
+    size_t *out_count
+);
+
+/* Returns raw bytes of a vocabulary piece (may be partial UTF-8). Borrowed until close. */
+const char *zenz_piece(
+    const zenz_engine *engine,
+    uint16_t token,
+    const char **out_bytes,
+    size_t *out_len
+);
+
+/* Evaluates `tokens[0..count]` and returns borrowed logits of length `*out_vocab_size`. */
+const char *zenz_evaluate(
+    zenz_engine *engine,
+    const uint16_t *tokens,
+    size_t count,
+    const float **out_logits,
+    size_t *out_vocab_size
 );
 
 #ifdef __cplusplus

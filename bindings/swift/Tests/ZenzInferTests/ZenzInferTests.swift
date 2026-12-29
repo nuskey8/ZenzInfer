@@ -27,6 +27,15 @@ struct ZenzInferTests {
 
         let fullCtx = ZenzContext(before: "川に", after: "を渡る", profile: "開発者", topic: "技術", style: "です・ます", preference: "簡潔")
         _ = try engine.convert(reading: "はし", context: fullCtx, maxTokens: 32)
+
+        #expect(engine.vocabSize == 6000)
+        #expect(engine.contextSize == 256)
+        let tokens = try engine.tokenize("\u{ee00}ハシ\u{ee01}")
+        #expect(!tokens.isEmpty)
+        let eosBytes = try engine.piece(UInt16(scores[2].nextToken))
+        #expect(String(bytes: eosBytes, encoding: .utf8) == "</s>")
+        let logits = try engine.evaluate(tokens)
+        #expect(logits.count == 6000)
     }
 
     @Test("Invalid thread count throws ZenzError")

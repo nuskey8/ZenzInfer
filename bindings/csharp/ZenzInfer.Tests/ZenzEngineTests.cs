@@ -37,6 +37,15 @@ public class ZenzEngineTests
 
         var fullCtx = new ZenzContext(Before: "川に", After: "を渡る", Profile: "開発者", Topic: "技術", Style: "です・ます", Preference: "簡潔");
         _ = engine.Convert("はし", context: fullCtx, maxTokens: 32);
+
+        await Assert.That(engine.VocabSize).IsEqualTo(6000);
+        await Assert.That(engine.ContextSize).IsEqualTo(256);
+        ushort[] tokens = engine.Tokenize("\uee00ハシ\uee01");
+        await Assert.That(tokens.Length).IsGreaterThan(0);
+        byte[] eosBytes = engine.Piece((ushort)scores[2].NextToken);
+        await Assert.That(System.Text.Encoding.UTF8.GetString(eosBytes)).IsEqualTo("</s>");
+        float[] logits = engine.Evaluate(tokens);
+        await Assert.That(logits.Length).IsEqualTo(6000);
     }
 
     [Test]

@@ -104,6 +104,14 @@ public final class ZenzEngine {
         }
     }
 
+    public var vocabSize: Int {
+        zenz_vocab_size(handle)
+    }
+
+    public var contextSize: Int {
+        zenz_context_size(handle)
+    }
+
     public func reset() {
         zenz_reset(handle)
     }
@@ -119,6 +127,45 @@ public final class ZenzEngine {
             throw ZenzError.engine(String(cString: err))
         }
         return String(cString: out!)
+    }
+
+    public func tokenize(_ text: String, maxTokens: Int = 256) throws -> [UInt16] {
+        if text.isEmpty { return [] }
+        var buf = [UInt16](repeating: 0, count: maxTokens)
+        var count = 0
+        let err: UnsafePointer<CChar>? = text.withCString { textPtr in
+            buf.withUnsafeMutableBufferPointer { outBuf in
+                zenz_tokenize(handle, textPtr, outBuf.baseAddress, maxTokens, &count)
+            }
+        }
+        if let err {
+            throw ZenzError.engine(String(cString: err))
+        }
+        return Array(buf.prefix(count))
+    }
+
+    public func piece(_ token: UInt16) throws -> [UInt8] {
+        var bytesPtr: UnsafePointer<CChar>?
+        var len = 0
+        let err = zenz_piece(handle, token, &bytesPtr, &len)
+        if let err {
+            throw ZenzError.engine(String(cString: err))
+        }
+        guard let bytesPtr, len > 0 else { return [] }
+        return Array(UnsafeRawBufferPointer(start: bytesPtr, count: len))
+    }
+
+    public func evaluate(_ tokens: [UInt16]) throws -> [Float] {
+        var logitsPtr: UnsafePointer<Float>?
+        var vocab = 0
+        let err: UnsafePointer<CChar>? = tokens.withUnsafeBufferPointer { buf in
+            zenz_evaluate(handle, buf.baseAddress, buf.count, &logitsPtr, &vocab)
+        }
+        if let err {
+            throw ZenzError.engine(String(cString: err))
+        }
+        guard let logitsPtr, vocab > 0 else { return [] }
+        return Array(UnsafeBufferPointer(start: logitsPtr, count: vocab))
     }
 
     /// Scores candidates into a caller-provided buffer with stack-allocated UTF-8 staging.

@@ -80,6 +80,26 @@ public sealed unsafe class ZenzEngine : IDisposable
         return handle;
     }
 
+    public int VocabSize
+    {
+        get
+        {
+            int size = (int)NativeMethods.zenz_vocab_size(GetHandle());
+            GC.KeepAlive(this);
+            return size;
+        }
+    }
+
+    public int ContextSize
+    {
+        get
+        {
+            int size = (int)NativeMethods.zenz_context_size(GetHandle());
+            GC.KeepAlive(this);
+            return size;
+        }
+    }
+
     public void Reset()
     {
         NativeMethods.zenz_reset(GetHandle());
@@ -114,6 +134,78 @@ public sealed unsafe class ZenzEngine : IDisposable
         {
             GC.KeepAlive(this);
             if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public ushort[] Tokenize(string text, int maxTokens = 256)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (text.Length == 0) return [];
+        nint handle = GetHandle();
+
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length) + 1;
+        byte[]? rented = maxBytes > StackBytesLimit ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        var outTokens = new ushort[maxTokens];
+        try
+        {
+            Span<byte> buf = rented is not null ? rented.AsSpan(0, maxBytes) : stackalloc byte[maxBytes];
+            _ = WriteUtf8(text, buf, 0);
+            nuint count = 0;
+            fixed (byte* textPtr = buf)
+            fixed (ushort* outPtr = outTokens)
+            {
+                byte* err = NativeMethods.zenz_tokenize(handle, textPtr, outPtr, (nuint)maxTokens, &count);
+                ThrowIfError(err);
+            }
+            return outTokens[..(int)count];
+        }
+        finally
+        {
+            GC.KeepAlive(this);
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public byte[] Piece(ushort token)
+    {
+        nint handle = GetHandle();
+        try
+        {
+            byte* bytesPtr = null;
+            nuint len = 0;
+            byte* err = NativeMethods.zenz_piece(handle, token, &bytesPtr, &len);
+            ThrowIfError(err);
+            if (bytesPtr is null || len == 0) return [];
+            var result = new byte[(int)len];
+            new ReadOnlySpan<byte>(bytesPtr, (int)len).CopyTo(result);
+            return result;
+        }
+        finally
+        {
+            GC.KeepAlive(this);
+        }
+    }
+
+    public float[] Evaluate(ReadOnlySpan<ushort> tokens)
+    {
+        nint handle = GetHandle();
+        try
+        {
+            float* logitsPtr = null;
+            nuint vocab = 0;
+            fixed (ushort* tokPtr = tokens)
+            {
+                byte* err = NativeMethods.zenz_evaluate(handle, tokPtr, (nuint)tokens.Length, &logitsPtr, &vocab);
+                ThrowIfError(err);
+            }
+            if (logitsPtr is null || vocab == 0) return [];
+            var result = new float[(int)vocab];
+            new ReadOnlySpan<float>(logitsPtr, (int)vocab).CopyTo(result);
+            return result;
+        }
+        finally
+        {
+            GC.KeepAlive(this);
         }
     }
 

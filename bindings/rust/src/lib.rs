@@ -13,7 +13,7 @@
 //! # Ok::<(), Error>(())
 //! ```
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::{fmt, ptr};
+use std::{fmt, ptr, slice};
 
 /// Optional context and condition tags for Zenz v3 conversion/scoring.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,6 +73,8 @@ unsafe extern "C" {
     fn zenz_open(path: Str, threads: usize, context: usize, out: *mut Handle) -> Str;
     fn zenz_close(engine: Handle);
     fn zenz_reset(engine: Handle);
+    fn zenz_vocab_size(engine: Handle) -> usize;
+    fn zenz_context_size(engine: Handle) -> usize;
     fn zenz_convert(
         engine: Handle,
         reading: Str,
@@ -87,6 +89,21 @@ unsafe extern "C" {
         candidates: *const Str,
         count: usize,
         out: *mut Score,
+    ) -> Str;
+    fn zenz_tokenize(
+        engine: Handle,
+        text: Str,
+        out_tokens: *mut u16,
+        max_tokens: usize,
+        out_count: *mut usize,
+    ) -> Str;
+    fn zenz_piece(engine: Handle, token: u16, out_bytes: *mut Str, out_len: *mut usize) -> Str;
+    fn zenz_evaluate(
+        engine: Handle,
+        tokens: *const u16,
+        count: usize,
+        out_logits: *mut *const f32,
+        out_vocab_size: *mut usize,
     ) -> Str;
 }
 
@@ -163,6 +180,14 @@ impl Engine {
         Ok(Self(handle))
     }
 
+    pub fn vocab_size(&self) -> usize {
+        unsafe { zenz_vocab_size(self.0) }
+    }
+
+    pub fn context_size(&self) -> usize {
+        unsafe { zenz_context_size(self.0) }
+    }
+
     pub fn reset(&mut self) {
         unsafe { zenz_reset(self.0) }
     }
@@ -223,6 +248,58 @@ impl Engine {
             ))?
         };
         Ok(scores)
+    }
+
+    pub fn tokenize(&self, text: &str, max_tokens: usize) -> Result<Vec<u16>, Error> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = input(text)?;
+        let mut tokens = vec![0u16; max_tokens];
+        let mut count = 0usize;
+        unsafe {
+            check(zenz_tokenize(
+                self.0,
+                text.as_ptr(),
+                tokens.as_mut_ptr(),
+                max_tokens,
+                &mut count,
+            ))?;
+        }
+        tokens.truncate(count);
+        Ok(tokens)
+    }
+
+    pub fn piece(&self, token: u16) -> Result<&[u8], Error> {
+        let mut bytes = ptr::null();
+        let mut len = 0usize;
+        unsafe {
+            check(zenz_piece(self.0, token, &mut bytes, &mut len))?;
+            Ok(if bytes.is_null() || len == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(bytes.cast::<u8>(), len)
+            })
+        }
+    }
+
+    pub fn evaluate(&mut self, tokens: &[u16]) -> Result<&[f32], Error> {
+        let mut logits = ptr::null();
+        let mut vocab = 0usize;
+        unsafe {
+            check(zenz_evaluate(
+                self.0,
+                tokens.as_ptr(),
+                tokens.len(),
+                &mut logits,
+                &mut vocab,
+            ))?;
+            Ok(if logits.is_null() || vocab == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(logits, vocab)
+            })
+        }
     }
 }
 

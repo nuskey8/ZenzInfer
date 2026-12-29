@@ -46,5 +46,13 @@ fn convert_reset_and_score() -> Result<(), Error> {
         preference: Some("簡潔"),
     };
     let _ = engine.convert("はし", Some(&full_ctx), 32)?;
+
+    assert_eq!(engine.vocab_size(), 6000);
+    assert_eq!(engine.context_size(), 256);
+    let tokens = engine.tokenize("\u{ee00}ハシ\u{ee01}", 64)?;
+    assert!(!tokens.is_empty());
+    assert_eq!(engine.piece(scores[2].next_token as u16)?, b"</s>");
+    let logits = engine.evaluate(&tokens)?;
+    assert_eq!(logits.len(), 6000);
     Ok(())
 }

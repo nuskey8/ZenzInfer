@@ -56,6 +56,27 @@ test "C ABI conversion, top-k, context, scoring and stack/heap candidate buffers
         };
         try expect(c.zenz_convert(engine, "はし", &full_ctx, 32, &text) == null);
 
+        // Low-level metadata, tokenizer, piece, and logit evaluation APIs.
+        try expect(c.zenz_vocab_size(engine) == 6000);
+        try expect(c.zenz_vocab_size(null) == 0);
+        try expect(c.zenz_context_size(engine) == 256);
+        try expect(c.zenz_context_size(null) == 0);
+
+        var tok_buf: [64]u16 = undefined;
+        var tok_count: usize = 0;
+        try expect(c.zenz_tokenize(engine, "\u{ee00}ハシ\u{ee01}", &tok_buf, tok_buf.len, &tok_count) == null);
+        try expect(tok_count > 0);
+
+        var piece_bytes: [*c]const u8 = null;
+        var piece_len: usize = 0;
+        try expect(c.zenz_piece(engine, @intCast(scores[2].next_token), &piece_bytes, &piece_len) == null);
+        try testing.expectEqualStrings("</s>", piece_bytes[0..piece_len]);
+
+        var logits_ptr: [*c]const f32 = null;
+        var vocab_out: usize = 0;
+        try expect(c.zenz_evaluate(engine, &tok_buf, tok_count, &logits_ptr, &vocab_out) == null);
+        try expect(vocab_out == 6000 and logits_ptr != null);
+
         // Exercise both the stack buffer (<= 64) and heap allocation (> 64) paths.
         try expect(c.zenz_convert(engine, "はし", &ctx, 96, &text) == null);
         try expect(c.zenz_score(engine, "はし", null, null, 0, null) == null);
