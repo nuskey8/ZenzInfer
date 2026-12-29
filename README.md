@@ -4,7 +4,7 @@ A fast inference engine specialized for zenz-v3.2/3.5 (a neural language model f
 
 ## 概要
 
-ZenzInferは日本語IME向けモデル、zenzに特化した推論エンジンです。zenz-v3.2/3.5系のモデルと日本語IME向けのユースケースに最適化されており、llama.cppに比べて1.7〜7.0倍ほど高速に動作します。また、メモリ消費も少なくなるように設計されています。
+ZenzInferは日本語IME向けモデル、zenzに特化した推論エンジンです。zenz-v3.2/3.5系のモデルと日本語IME向けのユースケースに最適化されており、llama.cppに比べて1.8〜6.6倍ほど高速に動作します。また、メモリ消費も少なくなるように設計されています。
 
 推論エンジン本体はゼロ依存のZigで実装されているほか、C APIやSwift/C#/Rust向けのバインディングを提供しています。
 
@@ -206,37 +206,37 @@ just bench
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |   1.06 ms |   3.50 ms |      3.31x |
-| `Keystroke`     |   0.27 ms |   1.91 ms |      7.07x |
-| `Mixed`         |   0.35 ms |   1.67 ms |      4.83x |
-| `Verify9`       |   0.55 ms |   1.57 ms |      2.87x |
-| `ConvertLong`   |   3.86 ms |  12.84 ms |      3.32x |
-| `KeystrokeLong` |   0.53 ms |   3.35 ms |      6.30x |
-| `Rank4`         |   0.39 ms |   1.73 ms |      4.41x |
+| `ConvertCold`   |   1.15 ms |   3.45 ms |      3.00x |
+| `Keystroke`     |   0.28 ms |   1.83 ms |      6.65x |
+| `Mixed`         |   0.30 ms |   1.49 ms |      4.93x |
+| `Verify9`       |   0.37 ms |   1.45 ms |      3.94x |
+| `ConvertLong`   |   3.72 ms |  10.50 ms |      2.82x |
+| `KeystrokeLong` |   0.48 ms |   2.97 ms |      6.17x |
+| `Rank4`         |   0.29 ms |   1.58 ms |      5.43x |
 
 ### zenz-v3.2-xsmall (`Q5_K_M`)
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |   4.03 ms |   7.63 ms |      1.90x |
-| `Keystroke`     |   1.14 ms |   3.56 ms |      3.12x |
-| `Mixed`         |   1.21 ms |   3.00 ms |      2.48x |
-| `Verify9`       |   1.47 ms |   3.81 ms |      2.59x |
-| `ConvertLong`   |  15.25 ms |  29.37 ms |      1.93x |
-| `KeystrokeLong` |   1.98 ms |   5.62 ms |      2.84x |
-| `Rank4`         |   1.04 ms |   3.21 ms |      3.10x |
+| `ConvertCold`   |   4.15 ms |   9.40 ms |      2.27x |
+| `Keystroke`     |   0.97 ms |   3.68 ms |      3.79x |
+| `Mixed`         |   1.00 ms |   3.24 ms |      3.24x |
+| `Verify9`       |   1.50 ms |   4.46 ms |      2.97x |
+| `ConvertLong`   |  14.30 ms |  44.00 ms |      3.08x |
+| `KeystrokeLong` |   1.74 ms |   6.40 ms |      3.68x |
+| `Rank4`         |   1.01 ms |   3.21 ms |      3.18x |
 
 ### zenz-v3.2-small (`Q5_K_M`)
 
 | ケース          | ZenzInfer | llama.cpp | 高速化倍率 |
 | --------------- | --------: | --------: | ---------: |
-| `ConvertCold`   |  18.19 ms |  31.60 ms |      1.74x |
-| `Keystroke`     |   3.61 ms |  13.16 ms |      3.64x |
-| `Mixed`         |   4.23 ms |  11.28 ms |      2.66x |
-| `Verify9`       |   4.89 ms |  14.57 ms |      2.98x |
-| `ConvertLong`   |  60.26 ms | 121.47 ms |      2.02x |
-| `KeystrokeLong` |   6.56 ms |  21.60 ms |      3.29x |
-| `Rank4`         |   3.71 ms |  12.77 ms |      3.44x |
+| `ConvertCold`   |  19.30 ms |  35.70 ms |      1.85x |
+| `Keystroke`     |   4.03 ms |  15.20 ms |      3.77x |
+| `Mixed`         |   4.08 ms |  17.50 ms |      4.29x |
+| `Verify9`       |   4.58 ms |  16.00 ms |      3.49x |
+| `ConvertLong`   |  57.20 ms | 125.00 ms |      2.19x |
+| `KeystrokeLong` |   6.72 ms |  22.10 ms |      3.29x |
+| `Rank4`         |   3.48 ms |  15.90 ms |      4.57x |
 
 ## ライセンス
 

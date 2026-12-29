@@ -1,4 +1,5 @@
 const std = @import("std");
+const kernels = @import("kernels.zig");
 const model_mod = @import("model.zig");
 
 pub const Model = model_mod.Model;
@@ -57,18 +58,11 @@ const Conversion = struct {
 
 fn tokenLogProb(logits: []const f32, best: Token, chosen: Token) f32 {
     const peak = logits[best];
-    var sum: f64 = 0;
-    for (logits) |v| sum += @exp(@as(f64, v - peak));
-    return (logits[chosen] - peak) - @as(f32, @floatCast(@log(sum)));
+    return (logits[chosen] - peak) - kernels.logSumExp(logits, peak);
 }
 
 pub fn top(logits: []const f32) !Token {
-    var best: usize = 0;
-    for (logits, 0..) |v, i| {
-        if (v > logits[best]) best = i;
-    }
-    if (!std.math.isFinite(logits[best])) return error.InvalidLogits;
-    return @intCast(best);
+    return kernels.argmax(logits);
 }
 
 pub fn Session(comptime Core: type) type {
@@ -462,10 +456,7 @@ pub fn Session(comptime Core: type) type {
             pub fn consume(self: *Scoring, i: usize, logits: []const f32) !void {
                 const node = &self.nodes[i - self.first];
                 const best = try top(logits);
-
-                var sum: f64 = 0;
-                for (logits) |v| sum += @exp(v - logits[best]);
-                const logz: f32 = @floatCast(@log(sum));
+                const logz = kernels.logSumExp(logits, logits[best]);
 
                 var child = node.child;
                 while (child != 0) : (child = self.nodes[child].sibling) {

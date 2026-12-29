@@ -279,13 +279,17 @@ fn engramSlots(ids: []const Token, at: usize, parents: ?[*]const usize, vocab: u
 const Rotation = [head_dim / 2][2]f32;
 
 fn rotate(x: []f32, rotation: *const Rotation) void {
+    const sign: Vec = .{ -1, 1, -1, 1 };
     for (0..x.len / head_dim) |head| {
         const values = x[head * head_dim ..];
-        for (rotation, 0..) |cs, i| {
-            const a = values[i * 2];
-            const b = values[i * 2 + 1];
-            values[i * 2] = a * cs[0] - b * cs[1];
-            values[i * 2 + 1] = a * cs[1] + b * cs[0];
+        var i: usize = 0;
+        while (i < head_dim / 2) : (i += 2) {
+            const v: Vec = values[i * 2 ..][0..4].*;
+            const cs: Vec = .{ rotation[i][0], rotation[i][1], rotation[i + 1][0], rotation[i + 1][1] };
+            const a = @shuffle(f32, v, undefined, @Vector(4, i32){ 0, 0, 2, 2 });
+            const b = @shuffle(f32, v, undefined, @Vector(4, i32){ 1, 1, 3, 3 }) * sign;
+            const cs_swap = @shuffle(f32, cs, undefined, @Vector(4, i32){ 1, 0, 3, 2 });
+            values[i * 2 ..][0..4].* = @mulAdd(Vec, b, cs_swap, a * cs);
         }
     }
 }
@@ -299,19 +303,24 @@ const Row = struct {
 
     // Single pass over the 4 streams computes RMS and all 8 router gates without libm calls.
     fn mix(self: *Row, router: Router, epsilon: f32, out: *[width]f32) void {
-        var sq: Vec = @splat(0);
+        var sq0: Vec = @splat(0);
+        var sq1: Vec = @splat(0);
         var acc: [2 * stream_count]Vec = @splat(@splat(0));
         var off: usize = 0;
-        while (off < stream_count * width) : (off += 4) {
-            const s: Vec = self.streams[off..][0..4].*;
-            sq = @mulAdd(Vec, s, s, sq);
+        while (off < stream_count * width) : (off += 8) {
+            const s0: Vec = self.streams[off..][0..4].*;
+            const s1: Vec = self.streams[off + 4 ..][0..4].*;
+            sq0 = @mulAdd(Vec, s0, s0, sq0);
+            sq1 = @mulAdd(Vec, s1, s1, sq1);
             inline for (0..2 * stream_count) |g| {
-                const w: Vec = router.weight[g * stream_count * width + off ..][0..4].*;
-                acc[g] = @mulAdd(Vec, s, w, acc[g]);
+                const w0: Vec = router.weight[g * stream_count * width + off ..][0..4].*;
+                const w1: Vec = router.weight[g * stream_count * width + off + 4 ..][0..4].*;
+                acc[g] = @mulAdd(Vec, s0, w0, acc[g]);
+                acc[g] = @mulAdd(Vec, s1, w1, acc[g]);
             }
         }
 
-        const scale: Vec = @splat(1 / @sqrt(@reduce(.Add, sq) / (stream_count * width) + epsilon));
+        const scale: Vec = @splat(1 / @sqrt(@reduce(.Add, sq0 + sq1) / (stream_count * width) + epsilon));
         const read_raw = reduce4(acc[0], acc[1], acc[2], acc[3]);
         const write_raw = reduce4(acc[4], acc[5], acc[6], acc[7]);
 
@@ -756,7 +765,11 @@ pub const State = struct {
                 rotate(qkv[0 .. width + kv_width], row.rotation);
                 row.query = qkv[0..width].*;
                 const dst = kv + 2 * kv_width * (start + t);
-                for (qkv[width..], 0..) |v, j| dst[j] = @floatCast(v);
+                var j: usize = 0;
+                while (j < 2 * kv_width) : (j += 8) {
+                    const v: @Vector(8, KV) = @floatCast(@as(@Vector(8, f32), qkv[width + j ..][0..8].*));
+                    dst[j..][0..8].* = v;
+                }
             }
 
             const last = i + 1 == self.weights.layers.len;

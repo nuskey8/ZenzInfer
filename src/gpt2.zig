@@ -107,18 +107,45 @@ pub const Weights = struct {
 };
 
 fn normalize(norm: Norm, x: [*]const f32, out: [*]f32, width: usize, eps: f32) void {
-    var sum: f32 = 0;
-    for (x[0..width]) |v| sum += v;
-
+    const Vec4f = @Vector(4, f32);
+    var s0: Vec4f = @splat(0);
+    var s1: Vec4f = @splat(0);
+    var s2: Vec4f = @splat(0);
+    var s3: Vec4f = @splat(0);
+    var i: usize = 0;
+    while (i < width) : (i += 16) {
+        s0 += x[i..][0..4].*;
+        s1 += x[i + 4 ..][0..4].*;
+        s2 += x[i + 8 ..][0..4].*;
+        s3 += x[i + 12 ..][0..4].*;
+    }
     const inv_width: f32 = @floatFromInt(width);
-    const mean = sum / inv_width;
+    const mean_val = @reduce(.Add, (s0 + s1) + (s2 + s3)) / inv_width;
+    const mean_v: Vec4f = @splat(mean_val);
 
-    var sq: f32 = 0;
-    for (x[0..width]) |v| sq = @mulAdd(f32, v - mean, v - mean, sq);
+    var q0: Vec4f = @splat(0);
+    var q1: Vec4f = @splat(0);
+    var q2: Vec4f = @splat(0);
+    var q3: Vec4f = @splat(0);
+    i = 0;
+    while (i < width) : (i += 16) {
+        const d0 = x[i..][0..4].* - mean_v;
+        const d1 = x[i + 4 ..][0..4].* - mean_v;
+        const d2 = x[i + 8 ..][0..4].* - mean_v;
+        const d3 = x[i + 12 ..][0..4].* - mean_v;
+        q0 = @mulAdd(Vec4f, d0, d0, q0);
+        q1 = @mulAdd(Vec4f, d1, d1, q1);
+        q2 = @mulAdd(Vec4f, d2, d2, q2);
+        q3 = @mulAdd(Vec4f, d3, d3, q3);
+    }
 
-    const scale = 1 / @sqrt(sq / inv_width + eps);
-    for (0..width) |i| {
-        out[i] = @mulAdd(f32, (x[i] - mean) * scale, norm.weight[i], norm.bias[i]);
+    const scale_v: Vec4f = @splat(1 / @sqrt(@reduce(.Add, (q0 + q1) + (q2 + q3)) / inv_width + eps));
+    i = 0;
+    while (i < width) : (i += 4) {
+        const v: Vec4f = x[i..][0..4].*;
+        const w: Vec4f = norm.weight[i..][0..4].*;
+        const b: Vec4f = norm.bias[i..][0..4].*;
+        out[i..][0..4].* = @mulAdd(Vec4f, (v - mean_v) * scale_v, w, b);
     }
 }
 
@@ -229,7 +256,11 @@ pub const State = struct {
             for (0..count) |t| {
                 const kv = mem + 2 * (pos + t) * width;
                 const src = self.ff + (3 * t + 1) * width;
-                for (0..2 * width) |j| kv[j] = @floatCast(src[j]);
+                var j: usize = 0;
+                while (j < 2 * width) : (j += 8) {
+                    const v: @Vector(8, KV) = @floatCast(@as(@Vector(8, f32), src[j..][0..8].*));
+                    kv[j..][0..8].* = v;
+                }
             }
 
             // At the final layer only positions with requested logits need attention.
@@ -246,14 +277,28 @@ pub const State = struct {
             mem += 2 * self.limit * width;
 
             self.project(layer.proj, self.tmp, count);
-            for (0..count * width) |i| hidden[i] += self.tmp[i];
+            {
+                var i: usize = 0;
+                while (i < count * width) : (i += 8) {
+                    const a: @Vector(8, f32) = hidden[i..][0..8].*;
+                    const b: @Vector(8, f32) = self.tmp[i..][0..8].*;
+                    hidden[i..][0..8].* = a + b;
+                }
+            }
 
             self.prepare(layer.ffn_norm, hidden, count);
             self.project(layer.up, self.ff, count);
             self.pool.run(count * 4 * width, 512, .{ .gelu = self });
 
             self.project(layer.down, self.tmp, count);
-            for (0..count * width) |i| hidden[i] += self.tmp[i];
+            {
+                var i: usize = 0;
+                while (i < count * width) : (i += 8) {
+                    const a: @Vector(8, f32) = hidden[i..][0..8].*;
+                    const b: @Vector(8, f32) = self.tmp[i..][0..8].*;
+                    hidden[i..][0..8].* = a + b;
+                }
+            }
         }
 
         self.prepare(self.weights.final_norm, hidden, count);

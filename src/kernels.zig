@@ -237,6 +237,13 @@ inline fn sdot(acc: Vec4i, a: Vec16i8, b: Vec16i8) Vec4i {
 }
 
 inline fn pairwiseAdd(a: Vec4i, b: Vec4i) Vec4i {
+    if (cpu.arch == .aarch64) {
+        return asm ("addp %[r].4s, %[a].4s, %[b].4s"
+            : [r] "=w" (-> Vec4i),
+            : [a] "w" (a),
+              [b] "w" (b),
+        );
+    }
     return @shuffle(i32, a, b, @Vector(4, i32){ 0, 2, -1, -3 }) +
         @shuffle(i32, a, b, @Vector(4, i32){ 1, 3, -2, -4 });
 }
@@ -406,17 +413,21 @@ noinline fn prefill(
     }
 }
 
+inline fn dotBlockVec(comptime five: bool, block_ptr: [*]const u8, x: *const Activation, sc: Scales5) Vec4i {
+    var acc: Vec4i = @splat(0);
+    inline for (0..if (five) 2 else 4) |i| {
+        const scales: Vec4i = if (five)
+            loadUnaligned(Vec4i16, sc.s[i * 4 ..].ptr)
+        else
+            loadUnaligned(@Vector(4, i8), block_ptr + 192 + i * 4);
+        acc += dotGroup(five, i * (if (five) 8 else 4), block_ptr, x) * scales;
+    }
+    return acc;
+}
+
 inline fn dotBlock(comptime five: bool, block_ptr: [*]const u8, x: *const Activation, sc: Scales5) i32 {
     if (dotprod) {
-        var acc: Vec4i = @splat(0);
-        inline for (0..if (five) 2 else 4) |i| {
-            const scales: Vec4i = if (five)
-                loadUnaligned(Vec4i16, sc.s[i * 4 ..].ptr)
-            else
-                loadUnaligned(@Vector(4, i8), block_ptr + 192 + i * 4);
-            acc += dotGroup(five, i * (if (five) 8 else 4), block_ptr, x) * scales;
-        }
-        return @reduce(.Add, acc);
+        return @reduce(.Add, dotBlockVec(five, block_ptr, x, sc));
     }
 
     if (avx2) {
@@ -533,28 +544,32 @@ noinline fn rows1x4(
 
         for (0..stride) |b| {
             const act = &x[b];
-            const pair_sums: @Vector(8, i32) = if (five) @as(@Vector(8, i16), act.pair_sums) else undefined;
-            var dots: [4]i32 = undefined;
-            var subs: [4]i32 = undefined;
-            var ds: [4]f16 = undefined;
-            var dmins: [4]f16 = undefined;
+            const pair_lo: Vec4i = if (five) @as(Vec4i16, act.pair_sums[0..4].*) else undefined;
+            const pair_hi: Vec4i = if (five) @as(Vec4i16, act.pair_sums[4..8].*) else undefined;
+            var dot_vecs: [4]Vec4i = undefined;
+            var sub_vecs: [4]Vec4i = undefined;
+            var ds: @Vector(4, f16) = undefined;
+            var dmins: @Vector(4, f16) = undefined;
 
-            for (0..4) |j| {
+            inline for (0..4) |j| {
                 const bp = w_ptrs[j];
                 w_ptrs[j] = bp + block_bytes;
                 const sc = if (five) scales5(bp) else undefined;
                 ds[j] = loadUnaligned(f16, bp + (if (five) 0 else 208));
-                dots[j] = dotBlock(five, bp, act, sc);
+                dot_vecs[j] = dotBlockVec(five, bp, act, sc);
                 if (five) {
                     dmins[j] = loadUnaligned(f16, bp + 2);
-                    const m_vec: @Vector(8, i32) = @as(@Vector(8, i16), sc.m);
-                    subs[j] = @reduce(.Add, m_vec * pair_sums);
+                    const m_lo: Vec4i = @as(Vec4i16, sc.m[0..4].*);
+                    const m_hi: Vec4i = @as(Vec4i16, sc.m[4..8].*);
+                    sub_vecs[j] = m_lo * pair_lo + m_hi * pair_hi;
                 }
             }
 
-            var v = @as(Vec4f, @floatCast(@as(@Vector(4, f16), ds))) * @as(Vec4f, @floatFromInt(@as(Vec4i, dots)));
+            const dots = pairwiseAdd(pairwiseAdd(dot_vecs[0], dot_vecs[1]), pairwiseAdd(dot_vecs[2], dot_vecs[3]));
+            var v = @as(Vec4f, @floatCast(ds)) * @as(Vec4f, @floatFromInt(dots));
             if (five) {
-                v = @mulAdd(Vec4f, -@as(Vec4f, @floatCast(@as(@Vector(4, f16), dmins))), @floatFromInt(@as(Vec4i, subs)), v);
+                const subs = pairwiseAdd(pairwiseAdd(sub_vecs[0], sub_vecs[1]), pairwiseAdd(sub_vecs[2], sub_vecs[3]));
+                v = @mulAdd(Vec4f, -@as(Vec4f, @floatCast(dmins)), @floatFromInt(subs), v);
             }
             acc_f = @mulAdd(Vec4f, v, splat4(act.scale), acc_f);
         }
@@ -629,6 +644,63 @@ pub inline fn exp4(x: Vec4f) Vec4f {
     const powers: @Vector(4, u32) =
         (@as(@Vector(4, u32), @bitCast(m)) +% @as(@Vector(4, u32), @splat(127))) << @splat(23);
     return poly * @as(Vec4f, @bitCast(powers));
+}
+
+pub fn argmax(logits: []const f32) !gguf.Token {
+    const Vec4u = @Vector(4, u32);
+    var max_v: [4]Vec4f = @splat(@splat(logits[0]));
+    var max_i: [4]Vec4u = @splat(@splat(0));
+
+    var i: usize = 0;
+    const base_lanes: Vec4u = .{ 0, 1, 2, 3 };
+    while (i + 16 <= logits.len) : (i += 16) {
+        inline for (0..4) |k| {
+            const v = loadUnaligned(Vec4f, logits.ptr + i + k * 4);
+            const idx = base_lanes +% @as(Vec4u, @splat(@intCast(i + k * 4)));
+            const better = v > max_v[k];
+            max_v[k] = @select(f32, better, v, max_v[k]);
+            max_i[k] = @select(u32, better, idx, max_i[k]);
+        }
+    }
+
+    var best_val = logits[0];
+    var best_idx: u32 = 0;
+    inline for (0..4) |k| {
+        const vals: [4]f32 = max_v[k];
+        const idxs: [4]u32 = max_i[k];
+        inline for (0..4) |lane| {
+            if (vals[lane] > best_val or (vals[lane] == best_val and idxs[lane] < best_idx)) {
+                best_val = vals[lane];
+                best_idx = idxs[lane];
+            }
+        }
+    }
+    while (i < logits.len) : (i += 1) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best_idx = @intCast(i);
+        }
+    }
+    if (!std.math.isFinite(best_val)) return error.InvalidLogits;
+    return @intCast(best_idx);
+}
+
+pub fn logSumExp(logits: []const f32, peak: f32) f32 {
+    const peak_v = splat4(peak);
+    var acc: [4]Vec4f = @splat(@splat(0));
+    var i: usize = 0;
+    while (i + 16 <= logits.len) : (i += 16) {
+        inline for (0..4) |k| {
+            const v = loadUnaligned(Vec4f, logits.ptr + i + k * 4);
+            acc[k] += exp4(v - peak_v);
+        }
+    }
+    const merged: [4]f32 = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    var sum: f64 = @as(f64, merged[0]) + @as(f64, merged[1]) + @as(f64, merged[2]) + @as(f64, merged[3]);
+    while (i < logits.len) : (i += 1) {
+        sum += @exp(@as(f64, logits[i] - peak));
+    }
+    return @floatCast(@log(sum));
 }
 
 pub const max_q8_blocks = 16;
@@ -1108,4 +1180,35 @@ test "SIMD swigluQuantizeQ8 matches scalar SiLU + quantizeQ8" {
             }
         }
     }
+}
+
+test "SIMD argmax and logSumExp match scalar reference" {
+    const testing = std.testing;
+    var rng = std.Random.DefaultPrng.init(123);
+
+    var logits: [6005]f32 = undefined;
+    for (&logits) |*v| v.* = (rng.random().float(f32) * 2 - 1) * 15.0;
+
+    // Tie-breaking: smallest index must win across SIMD lanes and tail.
+    logits[17] = 20.0;
+    logits[33] = 20.0;
+    logits[6004] = 20.0;
+    try testing.expectEqual(@as(gguf.Token, 17), try argmax(&logits));
+
+    // Tail winner.
+    logits[6004] = 25.0;
+    try testing.expectEqual(@as(gguf.Token, 6004), try argmax(&logits));
+
+    // logSumExp matches f64 scalar reference within 1e-4.
+    const peak = logits[6004];
+    var ref_sum: f64 = 0;
+    for (logits) |v| ref_sum += @exp(@as(f64, v - peak));
+    const ref_lse: f32 = @floatCast(@log(ref_sum));
+    try testing.expectApproxEqAbs(ref_lse, logSumExp(&logits, peak), 1e-4);
+
+    // Non-finite logits error.
+    var bad = [_]f32{ std.math.nan(f32), 1.0, 2.0 };
+    try testing.expectError(error.InvalidLogits, argmax(&bad));
+    var infs = [_]f32{ 0.0, std.math.inf(f32) };
+    try testing.expectError(error.InvalidLogits, argmax(&infs));
 }
