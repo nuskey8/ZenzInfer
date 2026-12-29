@@ -1,0 +1,388 @@
+const std = @import("std");
+const model_mod = @import("model.zig");
+
+pub const Model = model_mod.Model;
+pub const Token = model_mod.Token;
+
+const Allocator = std.mem.Allocator;
+
+const eos_token = model_mod.eos_token;
+const first_normal_token: Token = 4;
+const max_draft_tokens: usize = 24;
+const recent_history_len: usize = 8;
+
+const utf8_cont_mask: u8 = 0xc0;
+const utf8_cont_val: u8 = 0x80;
+
+pub const Score = extern struct {
+    log_probability: f32 = 0,
+    matched_tokens: i32 = 0,
+    next_token: i32 = -1,
+};
+
+const Node = struct {
+    token: Token = 0,
+    parent: u16 = 0,
+    child: usize = 0,
+    sibling: usize = 0,
+    score: Score = .{},
+};
+
+const Conversion = struct {
+    ids: []Token,
+    prompt: usize = 0,
+    len: usize = 0,
+
+    fn output(self: Conversion) []const Token {
+        return self.ids[self.prompt..self.len];
+    }
+};
+
+pub fn top(logits: []const f32) !Token {
+    var best: usize = 0;
+    for (logits, 0..) |v, i| {
+        if (v > logits[best]) best = i;
+    }
+    if (!std.math.isFinite(logits[best])) return error.InvalidLogits;
+    return @intCast(best);
+}
+
+pub fn Session(comptime Core: type) type {
+    return struct {
+        const Engine = @This();
+
+        arena: std.heap.ArenaAllocator,
+        core: Core,
+        ids: []Token,
+        scratch: []Token,
+        result: []u8,
+        recent: [recent_history_len]Conversion,
+        nodes: []Node,
+        parents: []usize,
+        leaves: []usize,
+
+        pub fn create(gpa: Allocator, io: std.Io, path: []const u8, threads: usize, context: usize) !*Engine {
+            const self = try gpa.create(Engine);
+            errdefer gpa.destroy(self);
+
+            self.arena = .init(gpa);
+            errdefer self.arena.deinit();
+
+            const arena = self.arena.allocator();
+            try self.core.init(arena, io, path, threads, context);
+            errdefer self.core.deinit();
+
+            self.ids = try arena.alloc(Token, context);
+            self.scratch = try arena.alloc(Token, context * 4);
+            self.result = try arena.alloc(u8, context * 32 + 1);
+            for (&self.recent) |*entry| {
+                entry.* = .{ .ids = try arena.alloc(Token, context) };
+            }
+            self.nodes = try arena.alloc(Node, context);
+            self.parents = try arena.alloc(usize, context);
+            self.leaves = try arena.alloc(usize, context);
+
+            return self;
+        }
+
+        pub fn destroy(self: *Engine) void {
+            const gpa = self.arena.child_allocator;
+            self.core.deinit();
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+
+        pub fn reset(self: *Engine) void {
+            self.core.valid = 0;
+            for (&self.recent) |*entry| {
+                entry.prompt = 0;
+                entry.len = 0;
+            }
+        }
+
+        pub fn tokenize(self: *const Engine, text: []const u8, out: []Token) ![]Token {
+            const len = try self.core.model.encode(text, out, .raw);
+            return out[0..len];
+        }
+
+        pub fn piece(self: *const Engine, id: Token) ![]const u8 {
+            if (id >= self.core.model.pieces.len) return error.InvalidToken;
+            return self.core.model.pieces[id];
+        }
+
+        pub fn evaluate(self: *Engine, ids: []const Token) ![]const f32 {
+            if (ids.len == 0 or ids.len > self.ids.len) return error.ContextFull;
+            for (ids) |id| {
+                if (id >= self.core.model.pieces.len) return error.InvalidToken;
+            }
+            try self.core.run(ids, ids.len - 1, null, null);
+            return self.core.logits[0..self.core.model.pieces.len];
+        }
+
+        fn buildPrompt(self: *Engine, reading: []const u8, before: []const u8, reserve: usize) !usize {
+            const model = &self.core.model;
+            if (self.ids.len < 7) return error.ContextFull;
+
+            const reading_len = try model.encode(reading, self.ids[3 .. self.ids.len - 3], .kana);
+            if (reading_len == 0) return error.EmptyReading;
+
+            @memcpy(self.ids[0..3], &model.markers[0]);
+            @memcpy(self.ids[reading_len + 3 ..][0..3], &model.markers[1]);
+
+            const reading_block_len = reading_len + 6;
+            const available = self.ids.len - reading_block_len -| reserve;
+            if (available <= 3 or before.len == 0) return reading_block_len;
+
+            // Limit work on a document prefix and never start inside a UTF-8 scalar.
+            var tail = before;
+            if (tail.len > available * 4) {
+                tail = tail[tail.len - available * 4 ..];
+                while (tail.len != 0 and tail[0] & utf8_cont_mask == utf8_cont_val) {
+                    tail = tail[1..];
+                }
+            }
+
+            const end = try model.encode(tail, self.scratch, .text);
+            var start = end -| (available - 3);
+            while (start < end and model.pieces[self.scratch[start]][0] & utf8_cont_mask == utf8_cont_val) {
+                start += 1;
+            }
+            if (start == end) return reading_block_len;
+
+            const prefix_len = 3 + end - start;
+            std.mem.copyBackwards(Token, self.ids[prefix_len .. prefix_len + reading_block_len], self.ids[0..reading_block_len]);
+            @memcpy(self.ids[0..3], &model.markers[2]);
+            @memcpy(self.ids[3..prefix_len], self.scratch[start..end]);
+
+            return reading_block_len + prefix_len;
+        }
+
+        fn decode(self: *Engine, tokens: []const Token) ![:0]const u8 {
+            var len: usize = 0;
+            for (tokens) |id| {
+                const bytes = self.core.model.pieces[id];
+                @memcpy(self.result[len..][0..bytes.len], bytes);
+                len += bytes.len;
+            }
+
+            if (!std.unicode.utf8ValidateSlice(self.result[0..len])) return error.InvalidUtf8;
+            self.result[len] = 0;
+            return self.result[0..len :0];
+        }
+
+        fn promoteRecent(self: *Engine, index: usize) void {
+            const item = self.recent[index];
+            std.mem.copyBackwards(Conversion, self.recent[1 .. index + 1], self.recent[0..index]);
+            self.recent[0] = item;
+        }
+
+        const Verify = struct {
+            ids: []Token,
+            accepted: usize,
+            next: ?Token = null,
+
+            pub fn consume(self: *Verify, i: usize, logits: []const f32) !void {
+                if (self.next != null) return;
+                const best = try top(logits);
+                if (i + 1 < self.ids.len and self.ids[i + 1] == best) {
+                    self.accepted += 1;
+                } else {
+                    self.next = best;
+                }
+            }
+        };
+
+        /// Converts a reading with optional preceding context. Returns a borrowed
+        /// NUL-terminated UTF-8 slice valid until the next conversion on this engine.
+        pub fn convert(self: *Engine, reading: []const u8, before: []const u8, max_tokens: usize) ![:0]const u8 {
+            if (max_tokens == 0) return error.InvalidGenerationLimit;
+
+            const ids = self.ids;
+            const prompt_len = try self.buildPrompt(reading, before, @min(max_tokens - 1, ids.len / 2));
+            const draft_limit = prompt_len + @min(max_tokens - 1, ids.len - prompt_len, max_draft_tokens);
+
+            var draft_len = prompt_len;
+            var append_kana = prompt_len == 7;
+
+            for (self.recent, 0..) |prev, index| {
+                if (prev.prompt == 0) break;
+
+                const common = std.mem.findDiff(Token, ids[0..prompt_len], prev.ids[0..prev.prompt]) orelse {
+                    if (prev.output().len >= max_tokens) return error.GenerationLimit;
+                    self.promoteRecent(index);
+                    return self.decode(prev.output());
+                };
+                if (index != 0) continue;
+
+                // Also propose the unchanged prefix when editing inside a phrase.
+                const near = common + 6 >= @max(prompt_len, prev.prompt);
+                const guess = if (near) prev.output().len else @min(prev.output().len, common -| 3);
+                draft_len += @min(draft_limit - prompt_len, guess);
+                @memcpy(ids[prompt_len..draft_len], prev.output()[0 .. draft_len - prompt_len]);
+                append_kana = common + 4 == prompt_len and prompt_len == prev.prompt + 1;
+            }
+
+            if (append_kana and draft_len < draft_limit) {
+                if (self.core.model.kana(ids[prompt_len - 4])) |kana_id| {
+                    ids[draft_len] = kana_id;
+                    draft_len += 1;
+                }
+            }
+
+            var verify: Verify = .{ .ids = ids[0..draft_len], .accepted = prompt_len };
+            try self.core.run(verify.ids, prompt_len - 1, null, &verify);
+
+            // If just one kanji changed, verify its trailing kana in the same pass.
+            const changed = verify.accepted;
+            const remaining = draft_len - changed;
+            const pieces = self.core.model.pieces;
+            if (changed > prompt_len and verify.next.? >= first_normal_token and
+                remaining >= 3 and remaining <= 4 and
+                pieces[verify.next.?].len == 3 and pieces[ids[changed]].len == 3)
+            {
+                ids[changed] = verify.next.?;
+                verify.accepted += 1;
+                verify.next = null;
+                try self.core.run(verify.ids, changed, null, &verify);
+            }
+
+            var len = verify.accepted;
+            self.core.valid = len;
+            var next = verify.next.?;
+
+            while (next >= first_normal_token) {
+                if (len == ids.len) return error.ContextFull;
+                ids[len] = next;
+                len += 1;
+
+                if (len >= prompt_len + 3 and
+                    ids[len - 3] == self.core.model.markers[0][0] and
+                    ids[len - 2] == self.core.model.markers[0][1])
+                {
+                    const last = pieces[next];
+                    if (last.len == 1 and last[0] >= 0x80 and last[0] <= 0x88) {
+                        return self.decode(ids[prompt_len .. len - 3]);
+                    }
+                }
+
+                if (len - prompt_len >= max_tokens) return error.GenerationLimit;
+
+                try self.core.run(ids[0..len], len - 1, null, null);
+                next = try top(self.core.logits[0..pieces.len]);
+            }
+
+            const text = try self.decode(ids[prompt_len..len]);
+            self.promoteRecent(self.recent.len - 1);
+
+            const entry = &self.recent[0];
+            @memcpy(entry.ids[0..len], ids[0..len]);
+            entry.prompt = prompt_len;
+            entry.len = len;
+            return text;
+        }
+
+        const Scoring = struct {
+            nodes: []Node,
+            first: usize,
+
+            fn extend(prev: Score, logits: []const f32, best: Token, id: Token, logz: f32) Score {
+                var s = prev;
+                s.log_probability += (logits[id] - logits[best]) - logz;
+                if (s.next_token < 0) {
+                    if (id == best and id != eos_token) {
+                        s.matched_tokens += 1;
+                    } else {
+                        s.next_token = best;
+                    }
+                }
+                return s;
+            }
+
+            pub fn consume(self: *Scoring, i: usize, logits: []const f32) !void {
+                const node = &self.nodes[i - self.first];
+                const best = try top(logits);
+
+                var sum: f64 = 0;
+                for (logits) |v| sum += @exp(v - logits[best]);
+                const logz: f32 = @floatCast(@log(sum));
+
+                var child = node.child;
+                while (child != 0) : (child = self.nodes[child].sibling) {
+                    self.nodes[child].score = extend(node.score, logits, best, self.nodes[child].token, logz);
+                }
+                node.score = extend(node.score, logits, best, eos_token, logz);
+            }
+        };
+
+        pub fn score(
+            self: *Engine,
+            reading: []const u8,
+            candidates: []const []const u8,
+            before: []const u8,
+            out: []Score,
+        ) !void {
+            if (out.len != candidates.len) return error.InvalidOutputLength;
+            if (out.len == 0) return;
+
+            const gpa = self.arena.child_allocator;
+            const leaves = if (out.len <= self.leaves.len)
+                self.leaves[0..out.len]
+            else
+                try gpa.alloc(usize, out.len);
+            defer if (out.len > self.leaves.len) gpa.free(leaves);
+
+            const nodes = self.nodes;
+            nodes[0] = .{};
+            var node_count: usize = 1;
+
+            // Build the candidate trie before clipping left context so every node fits.
+            for (candidates, leaves) |candidate, *leaf| {
+                const len = try self.core.model.encode(candidate, self.scratch, .text);
+                if (len == 0) return error.EmptyCandidate;
+
+                var cursor: usize = 0;
+                for (self.scratch[0..len]) |id| {
+                    var child = nodes[cursor].child;
+                    while (child != 0 and nodes[child].token != id) {
+                        child = nodes[child].sibling;
+                    }
+                    if (child == 0) {
+                        if (node_count == nodes.len) return error.ContextFull;
+                        child = node_count;
+                        node_count += 1;
+                        nodes[child] = .{
+                            .token = id,
+                            .parent = @intCast(cursor),
+                            .sibling = nodes[cursor].child,
+                        };
+                        nodes[cursor].child = child;
+                    }
+                    cursor = child;
+                }
+                leaf.* = cursor;
+            }
+
+            const first = try self.buildPrompt(reading, before, node_count - 1) - 1;
+            if (first + node_count > self.ids.len) return error.ContextFull;
+
+            for (nodes[1..node_count], first + 1..) |node, i| {
+                self.ids[i] = node.token;
+                self.parents[i] = first + node.parent + 1;
+            }
+            for (0..first + 1) |i| self.parents[i] = i;
+
+            var scoring: Scoring = .{ .nodes = nodes[0..node_count], .first = first };
+            try self.core.run(self.ids[0 .. first + node_count], first, self.parents.ptr, &scoring);
+
+            for (out, leaves) |*slot, leaf| slot.* = nodes[leaf].score;
+        }
+    };
+}
+
+test "top rejects non-finite logits and selects maximum finite index" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(Token, 2), try top(&.{ -1.0, 0.5, 3.25, 3.0 }));
+    try testing.expectError(error.InvalidLogits, top(&.{std.math.nan(f32)}));
+    try testing.expectError(error.InvalidLogits, top(&.{ 1.0, std.math.inf(f32) }));
+    try testing.expectError(error.InvalidLogits, top(&.{-std.math.inf(f32)}));
+}

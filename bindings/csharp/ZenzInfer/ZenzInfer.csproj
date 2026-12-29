@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <IsPackable>true</IsPackable>
+    <PackageId>ZenzInfer</PackageId>
+    <Description>A fast inference engine for Japanese IME Zenz v3 GGUF models.</Description>
+    <PackageTags>zenz;ime;japanese;gguf;inference;native;interop</PackageTags>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <!-- Bundle native shared libraries into runtimes/<rid>/native/ when present.
+       CI populates `runtimes/<rid>/native/` via -p:NativeLibsDir=...; local dev falls back to zig-out/lib/. -->
+  <PropertyGroup>
+    <NativeLibsDir Condition="'$(NativeLibsDir)' == ''">../../../zig-out/lib</NativeLibsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(NativeLibsDir)/osx-arm64/libzenzinfer.dylib"
+          Condition="Exists('$(NativeLibsDir)/osx-arm64/libzenzinfer.dylib')"
+          Pack="true"
+          PackagePath="runtimes/osx-arm64/native/libzenzinfer.dylib" />
+    <None Include="$(NativeLibsDir)/linux-x64/libzenzinfer.so"
+          Condition="Exists('$(NativeLibsDir)/linux-x64/libzenzinfer.so')"
+          Pack="true"
+          PackagePath="runtimes/linux-x64/native/libzenzinfer.so" />
+    <None Include="$(NativeLibsDir)/linux-arm64/libzenzinfer.so"
+          Condition="Exists('$(NativeLibsDir)/linux-arm64/libzenzinfer.so')"
+          Pack="true"
+          PackagePath="runtimes/linux-arm64/native/libzenzinfer.so" />
+    <None Include="$(NativeLibsDir)/win-x64/zenzinfer.dll"
+          Condition="Exists('$(NativeLibsDir)/win-x64/zenzinfer.dll')"
+          Pack="true"
+          PackagePath="runtimes/win-x64/native/zenzinfer.dll" />
+
+    <!-- Local single-platform fallback -->
+    <None Include="$(NativeLibsDir)/libzenzinfer.dylib"
+          Condition="Exists('$(NativeLibsDir)/libzenzinfer.dylib') And !Exists('$(NativeLibsDir)/osx-arm64/libzenzinfer.dylib')"
+          Pack="true"
+          PackagePath="runtimes/osx-arm64/native/libzenzinfer.dylib" />
+    <None Include="$(NativeLibsDir)/libzenzinfer.so"
+          Condition="Exists('$(NativeLibsDir)/libzenzinfer.so') And !Exists('$(NativeLibsDir)/linux-x64/libzenzinfer.so')"
+          Pack="true"
+          PackagePath="runtimes/linux-x64/native/libzenzinfer.so" />
+    <None Include="$(NativeLibsDir)/zenzinfer.dll"
+          Condition="Exists('$(NativeLibsDir)/zenzinfer.dll') And !Exists('$(NativeLibsDir)/win-x64/zenzinfer.dll')"
+          Pack="true"
+          PackagePath="runtimes/win-x64/native/zenzinfer.dll" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="bindings/csharp/ZenzInfer/ZenzInfer.csproj" />
+  <Project Path="bindings/csharp/ZenzInfer.Tests/ZenzInfer.Tests.csproj" />
+</Solution>

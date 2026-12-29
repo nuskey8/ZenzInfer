@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.17.1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  zig:
+    name: Zig (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: zig fmt --check build.zig src tests
+
+      - name: Build (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+  swift:
+    name: Swift (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build native library
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Create XCFramework
+        run: |
+          xcodebuild -create-xcframework \
+            -library zig-out/lib/libzenzinfer.a \
+            -headers include \
+            -output zig-out/ZenzInfer.xcframework
+
+      - name: Run Swift Testing
+        env:
+          ZENZINFER_LOCAL: "1"
+        run: swift test
+
+  csharp:
+    name: C# (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          dotnet-quality: ga
+
+      - name: Build native library
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Build solution
+        run: dotnet build -c Release ZenzInfer.slnx
+
+      - name: Run TUnit tests
+        shell: bash
+        run: |
+          export LD_LIBRARY_PATH="$PWD/zig-out/lib:${LD_LIBRARY_PATH:-}"
+          export DYLD_LIBRARY_PATH="$PWD/zig-out/lib:${DYLD_LIBRARY_PATH:-}"
+          export PATH="$PWD/zig-out/lib:$PWD/zig-out/bin:$PATH"
+          dotnet run --no-build -c Release --project bindings/csharp/ZenzInfer.Tests
+
+      - name: Pack NuGet package
+        run: dotnet pack --no-build -c Release bindings/csharp/ZenzInfer/ZenzInfer.csproj

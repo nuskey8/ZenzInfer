@@ -1,0 +1,96 @@
+const std = @import("std");
+const c = @import("zenzinfer.h");
+const testing = std.testing;
+const expect = testing.expect;
+
+const model_paths = [_][*c]const u8{
+    "models/zenz.gguf",
+    "models/zenz-v3.5-xsmall.gguf",
+};
+
+fn openC(path: [*c]const u8, threads: usize) !?*c.zenz_engine {
+    var engine: ?*c.zenz_engine = null;
+    if (c.zenz_open(path, threads, 256, &engine)) |err| {
+        if (std.mem.eql(u8, std.mem.span(err), "FileNotFound")) return null;
+        return error.OpenFailed;
+    }
+    return engine;
+}
+
+test "C ABI conversion, scoring and stack/heap candidate buffers" {
+    var ran: usize = 0;
+    for (model_paths) |path| {
+        const engine = (try openC(path, 4)) orelse continue;
+        defer c.zenz_close(engine);
+        ran += 1;
+
+        var text: [*c]const u8 = null;
+        try expect(c.zenz_convert(engine, "きょう", null, 96, &text) == null);
+        try testing.expectEqualStrings("今日", std.mem.span(text));
+
+        c.zenz_reset(engine);
+
+        const words = [_][*c]const u8{ "箸", "端", "橋" };
+        var scores: [3]c.zenz_score_t = undefined;
+        try expect(c.zenz_score(engine, "はし", "川に架かる", &words, words.len, &scores) == null);
+        try expect(scores[2].log_probability > scores[0].log_probability);
+        try expect(scores[2].log_probability > scores[1].log_probability);
+        try expect(scores[2].next_token == 3 and scores[2].matched_tokens == 1);
+
+        // Exercise both the stack buffer (<= 64) and heap allocation (> 64) paths.
+        try expect(c.zenz_convert(engine, "はし", "川に架かる", 96, &text) == null);
+        try expect(c.zenz_score(engine, "はし", null, null, 0, null) == null);
+
+        var many_words: [257][*c]const u8 = @splat("橋");
+        var many_scores: [258]c.zenz_score_t = undefined;
+        for ([_]usize{ 1, 64, 65, 257 }) |n| {
+            many_scores[n].next_token = -99;
+            try expect(c.zenz_score(engine, "はし", "川に架かる", &many_words, n, &many_scores) == null);
+            try expect(many_scores[n].next_token == -99);
+            for (many_scores[0..n]) |score| {
+                try expect(score.log_probability == many_scores[0].log_probability);
+                try expect(score.matched_tokens == 1 and score.next_token == 3);
+            }
+        }
+        try testing.expectEqualStrings("橋", std.mem.span(text));
+    }
+    if (ran == 0) return error.SkipZigTest;
+}
+
+test "C ABI argument validation and error recovery" {
+    var handle: ?*c.zenz_engine = null;
+    try expect(c.zenz_open("models/zenz.gguf", 4, 256, null) != null);
+    try expect(c.zenz_open(null, 4, 256, &handle) != null and handle == null);
+
+    const err = c.zenz_open("models/zenz.gguf", 0, 256, &handle);
+    try expect(err != null and handle == null);
+    try testing.expectEqualStrings("InvalidThreadCount", std.mem.span(err));
+
+    var out: [*c]const u8 = "stale";
+    try expect(c.zenz_convert(null, "はし", null, 96, &out) != null and out == null);
+    try expect(c.zenz_convert(null, null, null, 0, null) != null);
+    try expect(c.zenz_score(null, "はし", null, null, 0, null) != null);
+    c.zenz_reset(null);
+    c.zenz_close(null);
+
+    var ran: usize = 0;
+    for (model_paths) |path| {
+        const engine = (try openC(path, 2)) orelse continue;
+        defer c.zenz_close(engine);
+        ran += 1;
+
+        var words: [65][*c]const u8 = @splat("橋");
+        var scores: [65]c.zenz_score_t = undefined;
+        words[64] = null;
+
+        try expect(c.zenz_score(engine, "はし", null, &words, 65, &scores) != null);
+        try expect(c.zenz_score(engine, "はし", null, &words, 1, null) != null);
+        try expect(c.zenz_convert(engine, "\xff", null, 96, &out) != null and out == null);
+        try expect(c.zenz_convert(engine, null, null, 96, &out) != null and out == null);
+        try expect(c.zenz_convert(engine, "きょう", null, 1, &out) != null and out == null);
+
+        try expect(c.zenz_convert(engine, "きょう", null, 96, &out) == null);
+        try testing.expectEqualStrings("今日", std.mem.span(out));
+    }
+    if (ran == 0) return error.SkipZigTest;
+}

@@ -1,0 +1,8 @@
+/.zig-cache/
+/zig-out/
+/models/
+*.gguf
+.build
+/artifacts/
+/.nuget/
+/.cache/
