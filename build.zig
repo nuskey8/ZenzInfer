@@ -59,7 +59,8 @@ pub fn build(b: *std.Build) void {
     b.step("static", "Build the static C library").dependOn(&install_static.step);
 
     const c_shared = b.addLibrary(.{
-        .name = "zenzinfer",
+        // Avoid colliding with the managed ZenzInfer.dll assembly on case-insensitive Windows.
+        .name = if (target.result.os.tag == .windows) "libzenzinfer" else "zenzinfer",
         .linkage = .dynamic,
         .root_module = createDependentModule(b, "src/c.zig", target, optimize, engine),
         .use_llvm = true,

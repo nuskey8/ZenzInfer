@@ -6,6 +6,20 @@ internal static unsafe partial class NativeMethods
 {
     private const string LibraryName = "zenzinfer";
 
+    static NativeMethods()
+    {
+        NativeLibrary.SetDllImportResolver(typeof(NativeMethods).Assembly, static (name, assembly, searchPath) =>
+        {
+            if (name == LibraryName && OperatingSystem.IsWindows())
+            {
+                return NativeLibrary.TryLoad("libzenzinfer.dll", assembly, searchPath, out nint handle)
+                    ? handle
+                    : nint.Zero;
+            }
+            return nint.Zero;
+        });
+    }
+
     [LibraryImport(LibraryName)]
     internal static partial byte* zenz_open(
         byte* path,

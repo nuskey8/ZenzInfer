@@ -38,10 +38,10 @@
           Condition="Exists('$(NativeLibsDir)/linux-arm64/libzenzinfer.so')"
           Pack="true"
           PackagePath="runtimes/linux-arm64/native/libzenzinfer.so" />
-    <None Include="$(NativeLibsDir)/win-x64/zenzinfer.dll"
-          Condition="Exists('$(NativeLibsDir)/win-x64/zenzinfer.dll')"
+    <None Include="$(NativeLibsDir)/win-x64/libzenzinfer.dll"
+          Condition="Exists('$(NativeLibsDir)/win-x64/libzenzinfer.dll')"
           Pack="true"
-          PackagePath="runtimes/win-x64/native/zenzinfer.dll" />
+          PackagePath="runtimes/win-x64/native/libzenzinfer.dll" />
 
     <!-- Local single-platform fallback -->
     <None Include="$(NativeLibsDir)/libzenzinfer.dylib"
@@ -52,10 +52,10 @@
           Condition="Exists('$(NativeLibsDir)/libzenzinfer.so') And !Exists('$(NativeLibsDir)/linux-x64/libzenzinfer.so')"
           Pack="true"
           PackagePath="runtimes/linux-x64/native/libzenzinfer.so" />
-    <None Include="$(NativeLibsDir)/zenzinfer.dll"
-          Condition="Exists('$(NativeLibsDir)/zenzinfer.dll') And !Exists('$(NativeLibsDir)/win-x64/zenzinfer.dll')"
+    <None Include="$(NativeLibsDir)/libzenzinfer.dll"
+          Condition="Exists('$(NativeLibsDir)/libzenzinfer.dll') And !Exists('$(NativeLibsDir)/win-x64/libzenzinfer.dll')"
           Pack="true"
-          PackagePath="runtimes/win-x64/native/zenzinfer.dll" />
+          PackagePath="runtimes/win-x64/native/libzenzinfer.dll" />
   </ItemGroup>
 
 </Project>

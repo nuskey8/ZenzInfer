@@ -39,7 +39,7 @@ jobs:
           - os: windows-latest
             rid: win-x64
             target: x86_64-windows-gnu
-            shared: zenzinfer.dll
+            shared: libzenzinfer.dll
             static: zenzinfer.lib
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             mkdir -p dist/win-x64/bin
-            cp zig-out/bin/zenzinfer.lib dist/win-x64/bin/
+            cp zig-out/bin/libzenzinfer.lib dist/win-x64/bin/
             7z a "dist/zenzinfer-${{ matrix.rid }}.zip" "./dist/${{ matrix.rid }}/*"
           else
             tar -czf "dist/zenzinfer-${{ matrix.rid }}.tar.gz" -C "dist/${{ matrix.rid }}" .
