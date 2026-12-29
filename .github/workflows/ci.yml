@@ -39,6 +39,13 @@ jobs:
       - name: Test (ReleaseSafe)
         run: zig build test -Doptimize=ReleaseSafe --summary all
 
+      - name: Test Rust bindings
+        run: cargo test --workspace --locked
+
+      - name: Verify Rust package
+        if: runner.os == 'Linux'
+        run: cargo package --locked
+
   swift:
     name: Swift (macOS)
     runs-on: macos-latest

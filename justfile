@@ -51,6 +51,10 @@ xcframework:
 test-swift: xcframework
     ZENZINFER_LOCAL=1 swift test
 
+# Run Rust binding tests
+test-rust:
+    cargo test --workspace
+
 # Run C# binding tests
 test-csharp: build
     DYLD_LIBRARY_PATH="$PWD/zig-out/lib" LD_LIBRARY_PATH="$PWD/zig-out/lib" dotnet run -c Release --project bindings/csharp/ZenzInfer.Tests
