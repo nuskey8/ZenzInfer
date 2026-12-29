@@ -14,6 +14,15 @@ const recent_history_len: usize = 8;
 const utf8_cont_mask: u8 = 0xc0;
 const utf8_cont_val: u8 = 0x80;
 
+pub const Context = struct {
+    before: []const u8 = "",
+    after: []const u8 = "",
+    profile: []const u8 = "",
+    topic: []const u8 = "",
+    style: []const u8 = "",
+    preference: []const u8 = "",
+};
+
 pub const Score = extern struct {
     log_probability: f32 = 0,
     matched_tokens: i32 = 0,
@@ -119,7 +128,70 @@ pub fn Session(comptime Core: type) type {
             return self.core.logits[0..self.core.model.pieces.len];
         }
 
-        fn buildPrompt(self: *Engine, reading: []const u8, before: []const u8, reserve: usize) !usize {
+        fn clipUtf8Tail(text: []const u8, max_bytes: usize) []const u8 {
+            if (text.len <= max_bytes) return text;
+            var tail = text[text.len - max_bytes ..];
+            while (tail.len != 0 and tail[0] & utf8_cont_mask == utf8_cont_val) {
+                tail = tail[1..];
+            }
+            return tail;
+        }
+
+        fn clipUtf8Head(text: []const u8, max_bytes: usize) []const u8 {
+            if (text.len <= max_bytes) return text;
+            var end = max_bytes;
+            while (end != 0 and text[end] & utf8_cont_mask == utf8_cont_val) {
+                end -= 1;
+            }
+            return text[0..end];
+        }
+
+        fn appendSegment(
+            self: *Engine,
+            prefix_used: usize,
+            limit: usize,
+            marker_index: usize,
+            text: []const u8,
+            keep_tail: bool,
+        ) !usize {
+            if (text.len == 0 or limit <= 3) return 0;
+
+            const model = &self.core.model;
+            const work = self.scratch[prefix_used + 3 ..];
+            if (work.len == 0) return 0;
+
+            const max_bytes = @min((limit - 3) * 4, work.len);
+            const slice = if (keep_tail) clipUtf8Tail(text, max_bytes) else clipUtf8Head(text, max_bytes);
+            if (slice.len == 0) return 0;
+
+            const encoded = try model.encode(slice, work, .text);
+            if (encoded == 0) return 0;
+
+            const cap = limit - 3;
+            var start: usize = 0;
+            var end: usize = encoded;
+            if (keep_tail) {
+                start = encoded -| cap;
+                while (start < end and model.pieces[work[start]][0] & utf8_cont_mask == utf8_cont_val) {
+                    start += 1;
+                }
+            } else if (end > cap) {
+                end = cap;
+                while (end > 0 and model.pieces[work[end]][0] & utf8_cont_mask == utf8_cont_val) {
+                    end -= 1;
+                }
+            }
+            if (start >= end) return 0;
+
+            const seg_len = end - start;
+            @memcpy(self.scratch[prefix_used..][0..3], &model.markers[marker_index]);
+            if (start != 0) {
+                std.mem.copyForwards(Token, work[0..seg_len], work[start..end]);
+            }
+            return 3 + seg_len;
+        }
+
+        fn buildPrompt(self: *Engine, reading: []const u8, ctx: Context, reserve: usize) !usize {
             const model = &self.core.model;
             if (self.ids.len < 7) return error.ContextFull;
 
@@ -130,44 +202,62 @@ pub fn Session(comptime Core: type) type {
             @memcpy(self.ids[reading_len + 3 ..][0..3], &model.markers[1]);
 
             const reading_block_len = reading_len + 6;
-            const available = self.ids.len - reading_block_len -| reserve;
-            if (available <= 3 or before.len == 0) return reading_block_len;
+            var available = self.ids.len - reading_block_len -| reserve;
+            if (available <= 3) return reading_block_len;
 
-            // Limit work on a document prefix and never start inside a UTF-8 scalar.
-            var tail = before;
-            if (tail.len > available * 4) {
-                tail = tail[tail.len - available * 4 ..];
-                while (tail.len != 0 and tail[0] & utf8_cont_mask == utf8_cont_val) {
-                    tail = tail[1..];
-                }
+            // Prefix order follows zenz-v3 prompt spec:
+            // [U+EE03 profile][U+EE04 topic][U+EE05 style][U+EE06 preference][U+EE02 before][U+EE07 after] U+EE00 reading U+EE01
+            const conditions = [_]struct { marker: usize, text: []const u8 }{
+                .{ .marker = 3, .text = ctx.profile },
+                .{ .marker = 4, .text = ctx.topic },
+                .{ .marker = 5, .text = ctx.style },
+                .{ .marker = 6, .text = ctx.preference },
+            };
+
+            var prefix_len: usize = 0;
+            for (conditions) |seg| {
+                const used = try self.appendSegment(prefix_len, available, seg.marker, seg.text, false);
+                prefix_len += used;
+                available -= used;
             }
 
-            const end = try model.encode(tail, self.scratch, .text);
-            var start = end -| (available - 3);
-            while (start < end and model.pieces[self.scratch[start]][0] & utf8_cont_mask == utf8_cont_val) {
-                start += 1;
-            }
-            if (start == end) return reading_block_len;
+            // Reserve up to half of the remaining context budget for `after` so a long `before` never starves it.
+            const after_reserve = if (ctx.after.len > 0 and available >= 8)
+                @min(available / 2, 3 + ctx.after.len)
+            else
+                0;
+            const before_used = try self.appendSegment(prefix_len, available - after_reserve, 2, ctx.before, true);
+            prefix_len += before_used;
+            available -= before_used;
 
-            const prefix_len = 3 + end - start;
+            const after_used = try self.appendSegment(prefix_len, available, 7, ctx.after, false);
+            prefix_len += after_used;
+
+            if (prefix_len == 0) return reading_block_len;
+
             std.mem.copyBackwards(Token, self.ids[prefix_len .. prefix_len + reading_block_len], self.ids[0..reading_block_len]);
-            @memcpy(self.ids[0..3], &model.markers[2]);
-            @memcpy(self.ids[3..prefix_len], self.scratch[start..end]);
+            @memcpy(self.ids[0..prefix_len], self.scratch[0..prefix_len]);
 
             return reading_block_len + prefix_len;
         }
 
-        fn decode(self: *Engine, tokens: []const Token) ![:0]const u8 {
+        fn decodeInto(self: *Engine, tokens: []const Token, offset: usize) ![:0]const u8 {
             var len: usize = 0;
             for (tokens) |id| {
                 const bytes = self.core.model.pieces[id];
-                @memcpy(self.result[len..][0..bytes.len], bytes);
+                if (offset + len + bytes.len >= self.result.len) return error.OutputTooLong;
+                @memcpy(self.result[offset + len ..][0..bytes.len], bytes);
                 len += bytes.len;
             }
 
-            if (!std.unicode.utf8ValidateSlice(self.result[0..len])) return error.InvalidUtf8;
-            self.result[len] = 0;
-            return self.result[0..len :0];
+            const slice = self.result[offset..][0..len];
+            if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
+            self.result[offset + len] = 0;
+            return self.result[offset .. offset + len :0];
+        }
+
+        fn decode(self: *Engine, tokens: []const Token) ![:0]const u8 {
+            return self.decodeInto(tokens, 0);
         }
 
         fn promoteRecent(self: *Engine, index: usize) void {
@@ -192,13 +282,13 @@ pub fn Session(comptime Core: type) type {
             }
         };
 
-        /// Converts a reading with optional preceding context. Returns a borrowed
+        /// Converts a reading with optional context. Returns a borrowed
         /// NUL-terminated UTF-8 slice valid until the next conversion on this engine.
-        pub fn convert(self: *Engine, reading: []const u8, before: []const u8, max_tokens: usize) ![:0]const u8 {
+        pub fn convert(self: *Engine, reading: []const u8, ctx: Context, max_tokens: usize) ![:0]const u8 {
             if (max_tokens == 0) return error.InvalidGenerationLimit;
 
             const ids = self.ids;
-            const prompt_len = try self.buildPrompt(reading, before, @min(max_tokens - 1, ids.len / 2));
+            const prompt_len = try self.buildPrompt(reading, ctx, @min(max_tokens - 1, ids.len / 2));
             const draft_limit = prompt_len + @min(max_tokens - 1, ids.len - prompt_len, max_draft_tokens);
 
             var draft_len = prompt_len;
@@ -318,7 +408,7 @@ pub fn Session(comptime Core: type) type {
             self: *Engine,
             reading: []const u8,
             candidates: []const []const u8,
-            before: []const u8,
+            ctx: Context,
             out: []Score,
         ) !void {
             if (out.len != candidates.len) return error.InvalidOutputLength;
@@ -362,7 +452,7 @@ pub fn Session(comptime Core: type) type {
                 leaf.* = cursor;
             }
 
-            const first = try self.buildPrompt(reading, before, node_count - 1) - 1;
+            const first = try self.buildPrompt(reading, ctx, node_count - 1) - 1;
             if (first + node_count > self.ids.len) return error.ContextFull;
 
             for (nodes[1..node_count], first + 1..) |node, i| {

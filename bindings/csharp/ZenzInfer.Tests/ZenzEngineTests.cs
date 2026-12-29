@@ -27,12 +27,16 @@ public class ZenzEngineTests
 
         engine.Reset();
 
-        ZenzScore[] scores = engine.Score("はし", ["端", "箸", "橋"], before: "川に架かる");
+        var ctx = new ZenzContext(Before: "川に架かる");
+        ZenzScore[] scores = engine.Score("はし", ["端", "箸", "橋"], context: ctx);
         await Assert.That(scores.Length).IsEqualTo(3);
         await Assert.That(scores[2].LogProbability).IsGreaterThan(scores[0].LogProbability);
         await Assert.That(scores[2].LogProbability).IsGreaterThan(scores[1].LogProbability);
         await Assert.That(scores[2].MatchedTokens).IsEqualTo(1);
         await Assert.That(scores[2].NextToken).IsEqualTo(3);
+
+        var fullCtx = new ZenzContext(Before: "川に", After: "を渡る", Profile: "開発者", Topic: "技術", Style: "です・ます", Preference: "簡潔");
+        _ = engine.Convert("はし", context: fullCtx, maxTokens: 32);
     }
 
     [Test]

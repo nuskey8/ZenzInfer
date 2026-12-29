@@ -17,7 +17,7 @@ fn openC(path: [*c]const u8, threads: usize) !?*c.zenz_engine {
     return engine;
 }
 
-test "C ABI conversion, scoring and stack/heap candidate buffers" {
+test "C ABI conversion, top-k, context, scoring and stack/heap candidate buffers" {
     var ran: usize = 0;
     for (model_paths) |path| {
         const engine = (try openC(path, 4)) orelse continue;
@@ -30,22 +30,41 @@ test "C ABI conversion, scoring and stack/heap candidate buffers" {
 
         c.zenz_reset(engine);
 
+        const ctx = c.zenz_context_t{
+            .before = "川に架かる",
+            .after = null,
+            .profile = null,
+            .topic = null,
+            .style = null,
+            .preference = null,
+        };
         const words = [_][*c]const u8{ "箸", "端", "橋" };
         var scores: [3]c.zenz_score_t = undefined;
-        try expect(c.zenz_score(engine, "はし", "川に架かる", &words, words.len, &scores) == null);
+        try expect(c.zenz_score(engine, "はし", &ctx, &words, words.len, &scores) == null);
         try expect(scores[2].log_probability > scores[0].log_probability);
         try expect(scores[2].log_probability > scores[1].log_probability);
         try expect(scores[2].next_token == 3 and scores[2].matched_tokens == 1);
 
+        // Right context + metadata tags accepted cleanly.
+        const full_ctx = c.zenz_context_t{
+            .before = "川に",
+            .after = "を渡る",
+            .profile = "開発者",
+            .topic = "技術",
+            .style = "です・ます",
+            .preference = "簡潔",
+        };
+        try expect(c.zenz_convert(engine, "はし", &full_ctx, 32, &text) == null);
+
         // Exercise both the stack buffer (<= 64) and heap allocation (> 64) paths.
-        try expect(c.zenz_convert(engine, "はし", "川に架かる", 96, &text) == null);
+        try expect(c.zenz_convert(engine, "はし", &ctx, 96, &text) == null);
         try expect(c.zenz_score(engine, "はし", null, null, 0, null) == null);
 
         var many_words: [257][*c]const u8 = @splat("橋");
         var many_scores: [258]c.zenz_score_t = undefined;
         for ([_]usize{ 1, 64, 65, 257 }) |n| {
             many_scores[n].next_token = -99;
-            try expect(c.zenz_score(engine, "はし", "川に架かる", &many_words, n, &many_scores) == null);
+            try expect(c.zenz_score(engine, "はし", &ctx, &many_words, n, &many_scores) == null);
             try expect(many_scores[n].next_token == -99);
             for (many_scores[0..n]) |score| {
                 try expect(score.log_probability == many_scores[0].log_probability);
