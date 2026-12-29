@@ -10,6 +10,31 @@ public enum ZenzError: Error, Equatable, CustomStringConvertible, Sendable {
     }
 }
 
+public struct ZenzContext: Equatable, Sendable {
+    public var before: String?
+    public var after: String?
+    public var profile: String?
+    public var topic: String?
+    public var style: String?
+    public var preference: String?
+
+    public init(
+        before: String? = nil,
+        after: String? = nil,
+        profile: String? = nil,
+        topic: String? = nil,
+        style: String? = nil,
+        preference: String? = nil
+    ) {
+        self.before = before
+        self.after = after
+        self.profile = profile
+        self.topic = topic
+        self.style = style
+        self.preference = preference
+    }
+}
+
 @frozen
 public struct ZenzScore: Equatable, Sendable {
     // Mirrors `zenz_score_t` layout directly for zero-copy scoring.
@@ -22,6 +47,40 @@ public struct ZenzScore: Equatable, Sendable {
         self.logProbability = logProbability
         self.matchedTokens = matchedTokens
         self.nextToken = nextToken
+    }
+}
+
+private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) throws -> R) rethrows -> R {
+    if let value {
+        return try value.withCString { try body($0) }
+    }
+    return try body(nil)
+}
+
+private func withCContext<R>(_ context: ZenzContext?, _ body: (UnsafePointer<zenz_context_t>?) throws -> R) rethrows -> R {
+    guard let context else {
+        return try body(nil)
+    }
+    return try withOptionalCString(context.before) { beforePtr in
+        try withOptionalCString(context.after) { afterPtr in
+            try withOptionalCString(context.profile) { profilePtr in
+                try withOptionalCString(context.topic) { topicPtr in
+                    try withOptionalCString(context.style) { stylePtr in
+                        try withOptionalCString(context.preference) { prefPtr in
+                            var cCtx = zenz_context_t(
+                                before: beforePtr,
+                                after: afterPtr,
+                                profile: profilePtr,
+                                topic: topicPtr,
+                                style: stylePtr,
+                                preference: prefPtr
+                            )
+                            return try withUnsafePointer(to: &cCtx) { try body($0) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -49,15 +108,12 @@ public final class ZenzEngine {
         zenz_reset(handle)
     }
 
-    public func convert(reading: String, before: String? = nil, maxTokens: Int = 96) throws -> String {
+    public func convert(reading: String, context: ZenzContext? = nil, maxTokens: Int = 96) throws -> String {
         var out: UnsafePointer<CChar>?
         let err: UnsafePointer<CChar>? = reading.withCString { readingPtr in
-            if let before {
-                return before.withCString { beforePtr in
-                    zenz_convert(handle, readingPtr, beforePtr, maxTokens, &out)
-                }
+            withCContext(context) { ctxPtr in
+                zenz_convert(handle, readingPtr, ctxPtr, maxTokens, &out)
             }
-            return zenz_convert(handle, readingPtr, nil, maxTokens, &out)
         }
         if let err {
             throw ZenzError.engine(String(cString: err))
@@ -69,7 +125,7 @@ public final class ZenzEngine {
     public func score(
         reading: String,
         candidates: [String],
-        before: String? = nil,
+        context: ZenzContext? = nil,
         into outScores: UnsafeMutableBufferPointer<ZenzScore>
     ) throws {
         precondition(
@@ -105,12 +161,9 @@ public final class ZenzEngine {
                     .assumingMemoryBound(to: zenz_score_t.self)
 
                 let err: UnsafePointer<CChar>? = reading.withCString { readingPtr in
-                    if let before {
-                        return before.withCString { beforePtr in
-                            zenz_score(handle, readingPtr, beforePtr, ptrsBuf.baseAddress, count, rawOut)
-                        }
+                    withCContext(context) { ctxPtr in
+                        zenz_score(handle, readingPtr, ctxPtr, ptrsBuf.baseAddress, count, rawOut)
                     }
-                    return zenz_score(handle, readingPtr, nil, ptrsBuf.baseAddress, count, rawOut)
                 }
                 if let err {
                     throw ZenzError.engine(String(cString: err))
@@ -119,10 +172,10 @@ public final class ZenzEngine {
         }
     }
 
-    public func score(reading: String, candidates: [String], before: String? = nil) throws -> [ZenzScore] {
+    public func score(reading: String, candidates: [String], context: ZenzContext? = nil) throws -> [ZenzScore] {
         if candidates.isEmpty { return [] }
         return try Array<ZenzScore>(unsafeUninitializedCapacity: candidates.count) { buffer, initializedCount in
-            try self.score(reading: reading, candidates: candidates, before: before, into: buffer)
+            try self.score(reading: reading, candidates: candidates, context: context, into: buffer)
             initializedCount = candidates.count
         }
     }

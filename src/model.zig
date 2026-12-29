@@ -49,7 +49,7 @@ pub const Model = struct {
     weights: union(enum) { gpt2: gpt2.Weights, hc4: hc4.Weights },
     pieces: []const []const u8,
     ids: std.StringHashMap(Token),
-    markers: [3][3]Token,
+    markers: [8][3]Token,
 
     /// Loads a Zenz GGUF model. The caller owns the arena; all weights point
     /// directly into the read-only memory mapping.
@@ -168,7 +168,17 @@ pub const Model = struct {
             .weights = undefined,
         };
 
-        for ([_][]const u8{ "\u{ee00}", "\u{ee01}", "\u{ee02}" }, &model.markers) |tag, *marker| {
+        const marker_tags = [_][]const u8{
+            "\u{ee00}", // reading
+            "\u{ee01}", // output
+            "\u{ee02}", // left context (before)
+            "\u{ee03}", // profile
+            "\u{ee04}", // topic
+            "\u{ee05}", // style
+            "\u{ee06}", // preference
+            "\u{ee07}", // right context (after)
+        };
+        for (marker_tags, &model.markers) |tag, *marker| {
             if (try model.encode(tag, marker, .raw) != 3) return error.BadMarkers;
         }
 

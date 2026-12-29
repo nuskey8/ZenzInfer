@@ -2,6 +2,17 @@ using System.Runtime.InteropServices;
 
 namespace ZenzInfer;
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeZenzContext
+{
+    internal byte* Before;
+    internal byte* After;
+    internal byte* Profile;
+    internal byte* Topic;
+    internal byte* Style;
+    internal byte* Preference;
+}
+
 internal static unsafe partial class NativeMethods
 {
     private const string LibraryName = "zenzinfer";
@@ -38,7 +49,7 @@ internal static unsafe partial class NativeMethods
     internal static partial byte* zenz_convert(
         nint engine,
         byte* reading,
-        byte* before,
+        NativeZenzContext* context,
         nuint maxTokens,
         byte** outText
     );
@@ -47,7 +58,7 @@ internal static unsafe partial class NativeMethods
     internal static partial byte* zenz_score(
         nint engine,
         byte* reading,
-        byte* before,
+        NativeZenzContext* context,
         byte** candidates,
         nuint count,
         ZenzScore* outScores

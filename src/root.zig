@@ -2,6 +2,7 @@ const std = @import("std");
 const session = @import("session.zig");
 
 pub const Token = session.Token;
+pub const Context = session.Context;
 pub const Score = session.Score;
 pub const top = session.top;
 pub const Engine = session.Session(@import("inference.zig").Core);
@@ -42,21 +43,21 @@ test "conversion context, limits and exact logit check" {
     try testing.expectEqual(@as(Token, 490), try top(logits));
     try testing.expectApproxEqAbs(@as(f32, 20.576), logits[490], 0.5);
 
-    const isolated = try testing.allocator.dupe(u8, try engine.convert("はし", "", 96));
+    const isolated = try testing.allocator.dupe(u8, try engine.convert("はし", .{}, 96));
     defer testing.allocator.free(isolated);
 
-    try testing.expectEqualStrings("橋", try engine.convert("はし", "川に架かる", 96));
-    try testing.expectEqualStrings(isolated, try engine.convert("はし", "", 96));
-    try testing.expectEqualStrings("橋", try engine.convert("はし", @as([300]u8, @splat('a')) ++ "川に架かる", 96));
+    try testing.expectEqualStrings("橋", try engine.convert("はし", .{ .before = "川に架かる" }, 96));
+    try testing.expectEqualStrings(isolated, try engine.convert("はし", .{}, 96));
+    try testing.expectEqualStrings("橋", try engine.convert("はし", .{ .before = @as([300]u8, @splat('a')) ++ "川に架かる" }, 96));
 
     engine.reset();
-    try testing.expectEqualStrings("今日は", try engine.convert("きょうは", "", 96));
-    try testing.expectError(error.GenerationLimit, engine.convert("きょうは", "", 3));
-    try testing.expectEqualStrings("今日は", try engine.convert("きょうは", "", 4));
+    try testing.expectEqualStrings("今日は", try engine.convert("きょうは", .{}, 96));
+    try testing.expectError(error.GenerationLimit, engine.convert("きょうは", .{}, 3));
+    try testing.expectEqualStrings("今日は", try engine.convert("きょうは", .{}, 4));
 
-    try testing.expectError(error.EmptyReading, engine.convert("\r\n", "", 96));
-    try testing.expectError(error.ContextFull, engine.convert(&@as([251]u8, @splat('a')), "", 96));
-    try testing.expectError(error.InvalidGenerationLimit, engine.convert("き", "", 0));
+    try testing.expectError(error.EmptyReading, engine.convert("\r\n", .{}, 96));
+    try testing.expectError(error.ContextFull, engine.convert(&@as([251]u8, @splat('a')), .{}, 96));
+    try testing.expectError(error.InvalidGenerationLimit, engine.convert("き", .{}, 0));
     try testing.expectError(error.ContextFull, engine.evaluate(&.{}));
 }
 
@@ -78,10 +79,10 @@ test "multi-batch scoring matches sequential evaluation including EOS" {
     };
 
     var scores: [words.len]Score = undefined;
-    try testing.expectError(error.EmptyCandidate, engine.score("はし", &.{""}, "", scores[0..1]));
-    try testing.expectError(error.InvalidOutputLength, engine.score(reading, &words, "", scores[0..1]));
+    try testing.expectError(error.EmptyCandidate, engine.score("はし", &.{""}, .{}, scores[0..1]));
+    try testing.expectError(error.InvalidOutputLength, engine.score(reading, &words, .{}, scores[0..1]));
 
-    try engine.score(reading, &words, "", &scores);
+    try engine.score(reading, &words, .{}, &scores);
     try testing.expectEqual(@as(i32, 9), scores[0].matched_tokens);
     try testing.expectEqual(@as(i32, 3), scores[1].matched_tokens);
     try testing.expectEqual(@as(i32, 242), scores[1].next_token);
@@ -129,14 +130,14 @@ test "normal IME operations allocate only during construction" {
 
     const readings = [_][]const u8{ "き", "きょ", "きょう", "きょうは", "きょう", "きょうは", "きょうはいい" };
     for (readings) |reading| {
-        _ = try engine.convert(reading, "", 96);
+        _ = try engine.convert(reading, .{}, 96);
     }
 
     var scores: [4]Score = undefined;
-    try engine.score("はし", &.{ "箸", "橋", "端", "はし" }, "川に架かる", &scores);
+    try engine.score("はし", &.{ "箸", "橋", "端", "はし" }, .{ .before = "川に架かる" }, &scores);
     engine.reset();
 
-    try testing.expectEqualStrings("橋", try engine.convert("はし", "川に架かる", 96));
+    try testing.expectEqualStrings("橋", try engine.convert("はし", .{ .before = "川に架かる" }, 96));
     try testing.expect(!failing.has_induced_failure);
 }
 
@@ -150,14 +151,14 @@ test "exact context budget, shared candidate nodes and recovery from overflow" {
 
     var scores: [3]Score = undefined;
     // Two kana and six marker tokens leave exactly two nodes.
-    try engine.score("はし", &.{ "は", "はし", "はし" }, "長い文脈", &scores);
+    try engine.score("はし", &.{ "は", "はし", "はし" }, .{ .before = "長い文脈" }, &scores);
     try testing.expectEqual(scores[1], scores[2]);
 
-    try testing.expectError(error.ContextFull, engine.score("はし", &.{ "は", "はし", "橋" }, "", &scores));
+    try testing.expectError(error.ContextFull, engine.score("はし", &.{ "は", "はし", "橋" }, .{}, &scores));
     try testing.expectError(error.ContextFull, engine.evaluate(&@as([11]Token, @splat(5))));
     try testing.expectEqual(@as(usize, 6000), (try engine.evaluate(&@as([10]Token, @splat(5)))).len);
 
-    try engine.score("はし", &.{ "は", "はし", "はし" }, "", &scores);
+    try engine.score("はし", &.{ "は", "はし", "はし" }, .{}, &scores);
     try testing.expectEqual(scores[1], scores[2]);
 }
 
@@ -170,9 +171,14 @@ test "all reserved Zenz tags are rejected in user-provided fields" {
         _ = try std.unicode.utf8Encode(@intCast(code), &tag);
         var scores: [1]Score = undefined;
 
-        try std.testing.expectError(error.ReservedCharacter, engine.convert(&tag, "", 96));
-        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", &tag, 96));
-        try std.testing.expectError(error.ReservedCharacter, engine.score("はし", &.{&tag}, "", &scores));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert(&tag, .{}, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .before = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .after = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .profile = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .topic = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .style = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.convert("はし", .{ .preference = &tag }, 96));
+        try std.testing.expectError(error.ReservedCharacter, engine.score("はし", &.{&tag}, .{}, &scores));
     }
 }
 
@@ -234,20 +240,20 @@ test "HC4 conversion and batched scoring preserve per-branch history across cach
     failing.resize_fail_index = failing.resize_index;
 
     try testing.expectError(error.InvalidContext, Engine.create(testing.allocator, testing.io, path, 1, 257));
-    _ = try engine.convert("きょうはいいてんきで", "", 96);
-    try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", "", 96));
-    try testing.expectEqualStrings("橋", try engine.convert("はし", "川に架かる", 96));
+    _ = try engine.convert("きょうはいいてんきで", .{}, 96);
+    try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", .{}, 96));
+    try testing.expectEqualStrings("橋", try engine.convert("はし", .{ .before = "川に架かる" }, 96));
 
     const single = try Engine.create(testing.allocator, testing.io, path, 1, 256);
     defer single.destroy();
     const before = "明日の朝、散歩に出かけたら、近くの川に架かる";
     const words = [_][]const u8{ "橋", "箸", "橋の", "はし", "箸の", "端" };
     var scores: [words.len]Score = undefined;
-    try engine.score("はし", &words, before, &scores);
+    try engine.score("はし", &words, .{ .before = before }, &scores);
     for (scores, 0..) |score, i| {
         single.reset();
         var separate: [1]Score = undefined;
-        try single.score("はし", words[i..][0..1], before, &separate);
+        try single.score("はし", words[i..][0..1], .{ .before = before }, &separate);
         try testing.expectEqual(separate[0], score);
     }
     const ids: [65]Token = @splat(436);
@@ -257,6 +263,32 @@ test "HC4 conversion and batched scoring preserve per-branch history across cach
     try testing.expect(!failing.has_induced_failure);
 }
 
+test "right context, condition tags and long ASCII context budget split" {
+    const testing = std.testing;
+    const engine = try testEngine(4);
+    defer engine.destroy();
+
+    _ = try engine.convert("はし", .{
+        .before = "川に",
+        .after = "を渡る",
+        .profile = "エンジニア",
+        .topic = "技術",
+        .style = "です・ます",
+        .preference = "簡潔",
+    }, 32);
+
+    // Long ASCII `before` must not overflow scratch or starve `after`.
+    const long_ascii = @as([1200]u8, @splat('a'));
+    _ = try engine.convert("はし", .{
+        .before = &long_ascii,
+        .after = "を渡る" ++ long_ascii,
+    }, 32);
+    try testing.expectEqualStrings("橋", try engine.convert("はし", .{
+        .before = long_ascii ++ "川に",
+        .after = "を渡る",
+    }, 32));
+}
+
 test "fuzz IME tokenizer, convert, and score on arbitrary inputs" {
     const engine = testEngine(1) catch |err| switch (err) {
         error.SkipZigTest => return error.SkipZigTest,
@@ -264,7 +296,7 @@ test "fuzz IME tokenizer, convert, and score on arbitrary inputs" {
     };
     defer engine.destroy();
 
-    const Context = struct {
+    const FuzzContext = struct {
         engine: *Engine,
 
         fn testOne(self: @This(), smith: *std.testing.Smith) anyerror!void {
@@ -276,16 +308,16 @@ test "fuzz IME tokenizer, convert, and score on arbitrary inputs" {
             const split = input.len / 2;
             const reading = input[0..split];
             const before = input[split..];
-            if (self.engine.convert(reading, before, 8)) |text| {
+            if (self.engine.convert(reading, .{ .before = before }, 8)) |text| {
                 try std.testing.expect(std.unicode.utf8ValidateSlice(text));
             } else |_| {}
 
             var scores: [1]Score = undefined;
-            self.engine.score(reading, &.{before}, "", &scores) catch {};
+            self.engine.score(reading, &.{before}, .{}, &scores) catch {};
         }
     };
 
-    try std.testing.fuzz(Context{ .engine = engine }, Context.testOne, .{
+    try std.testing.fuzz(FuzzContext{ .engine = engine }, FuzzContext.testOne, .{
         .corpus = &.{
             "",
             "はし川に架かる",

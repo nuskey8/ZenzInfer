@@ -75,7 +75,7 @@ test "draft corrections, replacements, eviction and retyping agree with uncached
         var lengths: [trace.len]usize = undefined;
 
         for (trace, &results, &lengths) |reading, *buf, *len| {
-            const text = try engine.convert(reading, "", 96);
+            const text = try engine.convert(reading, .{}, 96);
             @memcpy(buf[0..text.len], text);
             len.* = text.len;
         }
@@ -101,7 +101,7 @@ test "branches match separate candidate scores after a warm prefix, reordering a
 
         for (0..reference.len) |i| {
             engine.reset();
-            try engine.score("はし", words[i .. i + 1], "川に架かる", reference[i .. i + 1]);
+            try engine.score("はし", words[i .. i + 1], .{ .before = "川に架かる" }, reference[i .. i + 1]);
         }
 
         var ids: [64]zenz.Token = undefined;
@@ -121,7 +121,7 @@ test "branches match separate candidate scores after a warm prefix, reordering a
             for (&batch, order) |*word, i| word.* = words[i];
 
             var scores: [4]zenz.Score = undefined;
-            try engine.score("はし", &batch, "川に架かる", &scores);
+            try engine.score("はし", &batch, .{ .before = "川に架かる" }, &scores);
 
             for (scores, order) |score, i| {
                 try testing.expectEqual(reference[i].matched_tokens, score.matched_tokens);
@@ -135,8 +135,8 @@ test "branches match separate candidate scores after a warm prefix, reordering a
             }
         }
 
-        try testing.expectEqualStrings("橋", try engine.convert("はし", "川に架かる", 96));
-        try testing.expectEqualStrings("日本語", try engine.convert("にほんご", "", 96));
+        try testing.expectEqualStrings("橋", try engine.convert("はし", .{ .before = "川に架かる" }, 96));
+        try testing.expectEqualStrings("日本語", try engine.convert("にほんご", .{}, 96));
     }
     if (ran == 0) return error.SkipZigTest;
 }
@@ -148,17 +148,17 @@ test "invalid input and generation failure do not poison subsequent KV reuse" {
         defer engine.destroy();
         ran += 1;
 
-        try testing.expectEqualStrings("今日", try engine.convert("きょう", "", 96));
-        try testing.expectError(error.GenerationLimit, engine.convert("きょうはいいてんきです", "", 2));
+        try testing.expectEqualStrings("今日", try engine.convert("きょう", .{}, 96));
+        try testing.expectError(error.GenerationLimit, engine.convert("きょうはいいてんきです", .{}, 2));
         try testing.expectError(error.InvalidToken, engine.evaluate(&.{6000}));
 
         var results: [1]zenz.Score = undefined;
-        try testing.expectError(error.ReservedCharacter, engine.score("はし", &.{"\u{ee08}"}, "", &results));
-        try testing.expectError(error.InvalidUtf8, engine.convert("はし", "\xf0\x80", 96));
+        try testing.expectError(error.ReservedCharacter, engine.score("はし", &.{"\u{ee08}"}, .{}, &results));
+        try testing.expectError(error.InvalidUtf8, engine.convert("はし", .{ .before = "\xf0\x80" }, 96));
 
-        try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", "", 96));
-        try testing.expectEqualStrings("今日", try engine.convert("キョウ", "", 3));
-        try testing.expectError(error.GenerationLimit, engine.convert("キョウ", "", 2));
+        try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", .{}, 96));
+        try testing.expectEqualStrings("今日", try engine.convert("キョウ", .{}, 3));
+        try testing.expectError(error.GenerationLimit, engine.convert("キョウ", .{}, 2));
     }
     if (ran == 0) return error.SkipZigTest;
 }

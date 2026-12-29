@@ -29,11 +29,13 @@ public:
     std::string convert(std::string_view reading, std::string_view before, size_t max_tokens) override {
         std::string reading_str(reading);
         std::string before_str(before);
+        zenz_context_t ctx{};
+        ctx.before = before_str.empty() ? nullptr : before_str.c_str();
         const char *out = nullptr;
         const char *err = zenz_convert(
             engine_,
             reading_str.c_str(),
-            before_str.empty() ? nullptr : before_str.c_str(),
+            before_str.empty() ? nullptr : &ctx,
             max_tokens,
             &out
         );
@@ -59,10 +61,12 @@ public:
             cand_ptrs_[i] = candidates[i].c_str();
         }
 
+        zenz_context_t ctx{};
+        ctx.before = before_str.empty() ? nullptr : before_str.c_str();
         const char *err = zenz_score(
             engine_,
             reading_str.c_str(),
-            before_str.empty() ? nullptr : before_str.c_str(),
+            before_str.empty() ? nullptr : &ctx,
             cand_ptrs_.data(),
             cand_ptrs_.size(),
             out.data()

@@ -5,6 +5,27 @@ const Engine = zenz.Engine;
 const CString = ?[*:0]const u8;
 const allocator = std.heap.c_allocator;
 
+pub const CContext = extern struct {
+    before: CString = null,
+    after: CString = null,
+    profile: CString = null,
+    topic: CString = null,
+    style: CString = null,
+    preference: CString = null,
+};
+
+fn toContext(raw: ?*const CContext) zenz.Context {
+    const c = raw orelse return .{};
+    return .{
+        .before = if (c.before) |s| std.mem.span(s) else "",
+        .after = if (c.after) |s| std.mem.span(s) else "",
+        .profile = if (c.profile) |s| std.mem.span(s) else "",
+        .topic = if (c.topic) |s| std.mem.span(s) else "",
+        .style = if (c.style) |s| std.mem.span(s) else "",
+        .preference = if (c.preference) |s| std.mem.span(s) else "",
+    };
+}
+
 export fn zenz_open(path: CString, threads: usize, context: usize, out: ?*?*Engine) CString {
     const handle = out orelse return "InvalidArgument";
     handle.* = null;
@@ -28,7 +49,7 @@ export fn zenz_reset(engine: ?*Engine) void {
 export fn zenz_convert(
     engine: ?*Engine,
     reading: CString,
-    before: CString,
+    ctx: ?*const CContext,
     max_tokens: usize,
     out: ?*CString,
 ) CString {
@@ -38,7 +59,7 @@ export fn zenz_convert(
     const e = engine orelse return "InvalidArgument";
     const input = reading orelse return "InvalidArgument";
 
-    const text = e.convert(std.mem.span(input), std.mem.span(before orelse ""), max_tokens) catch |err| {
+    const text = e.convert(std.mem.span(input), toContext(ctx), max_tokens) catch |err| {
         return @errorName(err);
     };
     if (std.mem.findScalar(u8, text, 0) != null) return "EmbeddedNul";
@@ -50,7 +71,7 @@ export fn zenz_convert(
 export fn zenz_score(
     engine: ?*Engine,
     reading: CString,
-    before: CString,
+    ctx: ?*const CContext,
     candidates: ?[*]const CString,
     count: usize,
     out: ?[*]zenz.Score,
@@ -73,7 +94,7 @@ export fn zenz_score(
         slot.* = std.mem.span(raw_candidates[i] orelse return "InvalidArgument");
     }
 
-    e.score(std.mem.span(input), list, std.mem.span(before orelse ""), scores[0..count]) catch |err| {
+    e.score(std.mem.span(input), list, toContext(ctx), scores[0..count]) catch |err| {
         return @errorName(err);
     };
     return null;
