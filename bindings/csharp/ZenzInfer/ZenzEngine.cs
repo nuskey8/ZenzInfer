@@ -71,7 +71,11 @@ public sealed unsafe class ZenzEngine : IDisposable
         return handle;
     }
 
-    public void Reset() => NativeMethods.zenz_reset(GetHandle());
+    public void Reset()
+    {
+        NativeMethods.zenz_reset(GetHandle());
+        GC.KeepAlive(this);
+    }
 
     public string Convert(string reading, string? before = null, int maxTokens = 96)
     {
@@ -107,6 +111,7 @@ public sealed unsafe class ZenzEngine : IDisposable
         }
         finally
         {
+            GC.KeepAlive(this);
             if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
@@ -172,6 +177,7 @@ public sealed unsafe class ZenzEngine : IDisposable
         }
         finally
         {
+            GC.KeepAlive(this);
             if (rentedBytes is not null) ArrayPool<byte>.Shared.Return(rentedBytes);
             if (rentedPtrs is not null) ArrayPool<nint>.Shared.Return(rentedPtrs);
         }
