@@ -49,6 +49,8 @@ pub const Model = struct {
     weights: union(enum) { gpt2: gpt2.Weights, hc4: hc4.Weights },
     pieces: []const []const u8,
     ids: std.StringHashMap(Token),
+    ascii_ids: [128]?Token = @splat(null),
+    kana_ids: [256]?Token = @splat(null),
     markers: [8][3]Token,
 
     /// Loads a Zenz GGUF model. The caller owns the arena; all weights point
@@ -168,6 +170,19 @@ pub const Model = struct {
             .weights = undefined,
         };
 
+        for (pieces, 0..) |piece, token_id| {
+            const id: Token = @intCast(token_id);
+            if (piece.len == 1 and piece[0] < 0x80) {
+                model.ascii_ids[piece[0]] = id;
+            } else if (piece.len == 3 and piece[0] == 0xe3) {
+                if (unicode.utf8Decode3(piece[0..3].*)) |cp| {
+                    if (cp >= 0x3000 and cp <= 0x30ff) {
+                        model.kana_ids[cp - 0x3000] = id;
+                    }
+                } else |_| {}
+            }
+        }
+
         const marker_tags = [_][]const u8{
             "\u{ee00}", // reading
             "\u{ee01}", // output
@@ -195,6 +210,30 @@ pub const Model = struct {
         var used: usize = 0;
 
         while (iter.nextCodepointSlice()) |raw| {
+            if (raw.len == 1) {
+                const b = raw[0];
+                if (mode == .raw) {
+                    if (used == dest.len) return error.ContextFull;
+                    dest[used] = self.ascii_ids[b] orelse return error.UnknownByte;
+                    used += 1;
+                    continue;
+                }
+                if (b == '\n' or b == '\r') continue;
+                if (b == ' ') {
+                    if (used == dest.len) return error.ContextFull;
+                    if (self.kana_ids[0]) |id| {
+                        dest[used] = id;
+                        used += 1;
+                        continue;
+                    }
+                } else if (self.ascii_ids[b]) |id| {
+                    if (used == dest.len) return error.ContextFull;
+                    dest[used] = id;
+                    used += 1;
+                    continue;
+                }
+            }
+
             var ch = raw;
             var buf: [4]u8 = undefined;
 
@@ -208,9 +247,35 @@ pub const Model = struct {
                     0x3041...0x3096 => if (mode == .kana) cp + 0x60 else cp,
                     else => cp,
                 };
+                if (normalized < 0x80) {
+                    if (self.ascii_ids[normalized]) |id| {
+                        if (used == dest.len) return error.ContextFull;
+                        dest[used] = id;
+                        used += 1;
+                        continue;
+                    }
+                } else if (normalized >= 0x3000 and normalized <= 0x30ff) {
+                    if (self.kana_ids[normalized - 0x3000]) |id| {
+                        if (used == dest.len) return error.ContextFull;
+                        dest[used] = id;
+                        used += 1;
+                        continue;
+                    }
+                }
                 if (normalized != cp) {
                     ch = buf[0..try unicode.utf8Encode(normalized, &buf)];
                 }
+            } else if (raw.len == 3 and raw[0] == 0xe3) {
+                if (unicode.utf8Decode3(raw[0..3].*)) |cp| {
+                    if (cp >= 0x3000 and cp <= 0x30ff) {
+                        if (self.kana_ids[cp - 0x3000]) |id| {
+                            if (used == dest.len) return error.ContextFull;
+                            dest[used] = id;
+                            used += 1;
+                            continue;
+                        }
+                    }
+                } else |_| {}
             }
 
             if (used == dest.len) return error.ContextFull;
@@ -256,12 +321,10 @@ pub const Model = struct {
         const piece = self.pieces[id];
         if (piece.len != 3 or piece[0] != 0xe3) return null;
 
-        const cp = unicode.utf8Decode(piece) catch return null;
+        const cp = unicode.utf8Decode3(piece[0..3].*) catch return null;
         if (cp < 0x30a1 or cp > 0x30f6) return null;
 
-        var buf: [3]u8 = undefined;
-        _ = unicode.utf8Encode(cp - 0x60, &buf) catch return null;
-        return self.ids.get(&buf);
+        return self.kana_ids[cp - 0x60 - 0x3000];
     }
 };
 

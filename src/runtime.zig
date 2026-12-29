@@ -1,5 +1,6 @@
 const std = @import("std");
 const cpu = @import("builtin").cpu;
+const kernels = @import("kernels.zig");
 const Io = std.Io;
 
 pub const KV = if (cpu.arch == .aarch64 or cpu.has(.x86, .f16c)) f16 else f32;
@@ -144,40 +145,112 @@ pub fn attention(
     const attn_scale: f32 = 1 / @sqrt(@as(f32, dim));
     var scores: [4096]f32 = undefined;
     var peak: f32 = -std.math.inf(f32);
+    var count: usize = 0;
 
-    // Store parent positions plus one; zero ends the path.
-    var cursor = last + 1;
-    while (cursor != 0) {
-        const i = cursor - 1;
-        const key = kv + 2 * i * width;
-        var parts: Vec4f = @splat(0);
-        inline for (0..dim / 4) |l| {
-            parts = @mulAdd(Vec4f, loadVec4(q + l * 4), loadVec4(key + l * 4), parts);
+    if (parents) |p| {
+        var indices: [4096]u16 = undefined;
+        var cursor = last + 1;
+        while (cursor != 0) {
+            const i = cursor - 1;
+            const key = kv + 2 * i * width;
+            var p0: Vec4f = @splat(0);
+            var p1: Vec4f = @splat(0);
+            var p2: Vec4f = @splat(0);
+            var p3: Vec4f = @splat(0);
+            comptime std.debug.assert(dim % 16 == 0);
+            inline for (0..dim / 16) |g| {
+                p0 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 0) * 4), loadVec4(key + (g * 4 + 0) * 4), p0);
+                p1 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 1) * 4), loadVec4(key + (g * 4 + 1) * 4), p1);
+                p2 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 2) * 4), loadVec4(key + (g * 4 + 2) * 4), p2);
+                p3 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 3) * 4), loadVec4(key + (g * 4 + 3) * 4), p3);
+            }
+            const parts = (p0 + p1) + (p2 + p3);
+            const sc = ((parts[0] + parts[1]) + (parts[2] + parts[3])) * attn_scale;
+            indices[count] = @intCast(i);
+            scores[count] = sc;
+            count += 1;
+            peak = @max(peak, sc);
+            cursor = p[i];
         }
-        scores[i] = ((parts[0] + parts[1]) + (parts[2] + parts[3])) * attn_scale;
-        peak = @max(peak, scores[i]);
-        cursor = if (parents) |p| p[i] else i;
-    }
 
-    var total: f32 = 0;
-    var sums: [dim / 4]Vec4f = @splat(@splat(0));
-
-    cursor = last + 1;
-    while (cursor != 0) {
-        const i = cursor - 1;
-        const weight = @exp(scores[i] - peak);
-        total += weight;
-
-        const value = kv + (2 * i + 1) * width;
-        inline for (0..dim / 4) |l| {
-            sums[l] = @mulAdd(Vec4f, loadVec4(value + l * 4), @splat(weight), sums[l]);
+        var total_v: Vec4f = @splat(0);
+        const peak_v: Vec4f = @splat(peak);
+        var j: usize = 0;
+        while (j + 4 <= count) : (j += 4) {
+            const w = kernels.exp4(scores[j..][0..4].* - peak_v);
+            scores[j..][0..4].* = w;
+            total_v += w;
         }
-        cursor = if (parents) |path| path[i] else i;
-    }
+        var total = @reduce(.Add, total_v);
+        while (j < count) : (j += 1) {
+            const w = @exp(scores[j] - peak);
+            scores[j] = w;
+            total += w;
+        }
 
-    const inv_total: Vec4f = @splat(1 / total);
-    inline for (0..dim / 4) |l| {
-        out[l * 4 ..][0..4].* = sums[l] * inv_total;
+        var sums: [dim / 4]Vec4f = @splat(@splat(0));
+        for (0..count) |k| {
+            const w: Vec4f = @splat(scores[k]);
+            const value = kv + (2 * @as(usize, indices[k]) + 1) * width;
+            inline for (0..dim / 4) |l| {
+                sums[l] = @mulAdd(Vec4f, loadVec4(value + l * 4), w, sums[l]);
+            }
+        }
+
+        const inv_total: Vec4f = @splat(1 / total);
+        inline for (0..dim / 4) |l| {
+            out[l * 4 ..][0..4].* = sums[l] * inv_total;
+        }
+    } else {
+        count = last + 1;
+        for (0..count) |k| {
+            const i = last - k;
+            const key = kv + 2 * i * width;
+            var p0: Vec4f = @splat(0);
+            var p1: Vec4f = @splat(0);
+            var p2: Vec4f = @splat(0);
+            var p3: Vec4f = @splat(0);
+            comptime std.debug.assert(dim % 16 == 0);
+            inline for (0..dim / 16) |g| {
+                p0 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 0) * 4), loadVec4(key + (g * 4 + 0) * 4), p0);
+                p1 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 1) * 4), loadVec4(key + (g * 4 + 1) * 4), p1);
+                p2 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 2) * 4), loadVec4(key + (g * 4 + 2) * 4), p2);
+                p3 = @mulAdd(Vec4f, loadVec4(q + (g * 4 + 3) * 4), loadVec4(key + (g * 4 + 3) * 4), p3);
+            }
+            const parts = (p0 + p1) + (p2 + p3);
+            const sc = ((parts[0] + parts[1]) + (parts[2] + parts[3])) * attn_scale;
+            scores[k] = sc;
+            peak = @max(peak, sc);
+        }
+
+        var total_v: Vec4f = @splat(0);
+        const peak_v: Vec4f = @splat(peak);
+        var j: usize = 0;
+        while (j + 4 <= count) : (j += 4) {
+            const w = kernels.exp4(scores[j..][0..4].* - peak_v);
+            scores[j..][0..4].* = w;
+            total_v += w;
+        }
+        var total = @reduce(.Add, total_v);
+        while (j < count) : (j += 1) {
+            const w = @exp(scores[j] - peak);
+            scores[j] = w;
+            total += w;
+        }
+
+        var sums: [dim / 4]Vec4f = @splat(@splat(0));
+        for (0..count) |k| {
+            const w: Vec4f = @splat(scores[k]);
+            const value = kv + (2 * (last - k) + 1) * width;
+            inline for (0..dim / 4) |l| {
+                sums[l] = @mulAdd(Vec4f, loadVec4(value + l * 4), w, sums[l]);
+            }
+        }
+
+        const inv_total: Vec4f = @splat(1 / total);
+        inline for (0..dim / 4) |l| {
+            out[l * 4 ..][0..4].* = sums[l] * inv_total;
+        }
     }
 }
 
