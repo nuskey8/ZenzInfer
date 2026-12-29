@@ -46,6 +46,14 @@ export fn zenz_reset(engine: ?*Engine) void {
     if (engine) |e| e.reset();
 }
 
+export fn zenz_vocab_size(engine: ?*const Engine) usize {
+    return if (engine) |e| e.vocabSize() else 0;
+}
+
+export fn zenz_context_size(engine: ?*const Engine) usize {
+    return if (engine) |e| e.contextSize() else 0;
+}
+
 export fn zenz_convert(
     engine: ?*Engine,
     reading: CString,
@@ -97,5 +105,71 @@ export fn zenz_score(
     e.score(std.mem.span(input), list, toContext(ctx), scores[0..count]) catch |err| {
         return @errorName(err);
     };
+    return null;
+}
+
+export fn zenz_tokenize(
+    engine: ?*const Engine,
+    text: CString,
+    out_tokens: ?[*]zenz.Token,
+    max_tokens: usize,
+    out_count: ?*usize,
+) CString {
+    const count_ptr = out_count orelse return "InvalidArgument";
+    count_ptr.* = 0;
+
+    const e = engine orelse return "InvalidArgument";
+    const input = text orelse return "InvalidArgument";
+    const slice = std.mem.span(input);
+    if (slice.len == 0) return null;
+
+    const buf = out_tokens orelse return "InvalidArgument";
+    const ids = e.tokenize(slice, buf[0..max_tokens]) catch |err| {
+        return @errorName(err);
+    };
+    count_ptr.* = ids.len;
+    return null;
+}
+
+export fn zenz_piece(
+    engine: ?*const Engine,
+    token: zenz.Token,
+    out_bytes: ?*?[*]const u8,
+    out_len: ?*usize,
+) CString {
+    const bytes_ptr = out_bytes orelse return "InvalidArgument";
+    const len_ptr = out_len orelse return "InvalidArgument";
+    bytes_ptr.* = null;
+    len_ptr.* = 0;
+
+    const e = engine orelse return "InvalidArgument";
+    const bytes = e.piece(token) catch |err| {
+        return @errorName(err);
+    };
+    bytes_ptr.* = bytes.ptr;
+    len_ptr.* = bytes.len;
+    return null;
+}
+
+export fn zenz_evaluate(
+    engine: ?*Engine,
+    tokens: ?[*]const zenz.Token,
+    count: usize,
+    out_logits: ?*?[*]const f32,
+    out_vocab_size: ?*usize,
+) CString {
+    const logits_ptr = out_logits orelse return "InvalidArgument";
+    logits_ptr.* = null;
+    if (out_vocab_size) |p| p.* = 0;
+
+    const e = engine orelse return "InvalidArgument";
+    if (count == 0) return "ContextFull";
+    const ids = tokens orelse return "InvalidArgument";
+
+    const logits = e.evaluate(ids[0..count]) catch |err| {
+        return @errorName(err);
+    };
+    logits_ptr.* = logits.ptr;
+    if (out_vocab_size) |p| p.* = logits.len;
     return null;
 }

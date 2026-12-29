@@ -109,6 +109,14 @@ pub fn Session(comptime Core: type) type {
             }
         }
 
+        pub fn vocabSize(self: *const Engine) usize {
+            return self.core.model.pieces.len;
+        }
+
+        pub fn contextSize(self: *const Engine) usize {
+            return self.ids.len;
+        }
+
         pub fn tokenize(self: *const Engine, text: []const u8, out: []Token) ![]Token {
             const len = try self.core.model.encode(text, out, .raw);
             return out[0..len];

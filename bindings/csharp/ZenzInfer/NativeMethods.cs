@@ -46,6 +46,12 @@ internal static unsafe partial class NativeMethods
     internal static partial void zenz_reset(nint engine);
 
     [LibraryImport(LibraryName)]
+    internal static partial nuint zenz_vocab_size(nint engine);
+
+    [LibraryImport(LibraryName)]
+    internal static partial nuint zenz_context_size(nint engine);
+
+    [LibraryImport(LibraryName)]
     internal static partial byte* zenz_convert(
         nint engine,
         byte* reading,
@@ -62,5 +68,31 @@ internal static unsafe partial class NativeMethods
         byte** candidates,
         nuint count,
         ZenzScore* outScores
+    );
+
+    [LibraryImport(LibraryName)]
+    internal static partial byte* zenz_tokenize(
+        nint engine,
+        byte* text,
+        ushort* outTokens,
+        nuint maxTokens,
+        nuint* outCount
+    );
+
+    [LibraryImport(LibraryName)]
+    internal static partial byte* zenz_piece(
+        nint engine,
+        ushort token,
+        byte** outBytes,
+        nuint* outLen
+    );
+
+    [LibraryImport(LibraryName)]
+    internal static partial byte* zenz_evaluate(
+        nint engine,
+        ushort* tokens,
+        nuint count,
+        float** outLogits,
+        nuint* outVocabSize
     );
 }
