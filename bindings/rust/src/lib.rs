@@ -58,6 +58,7 @@ pub struct Score {
 
 type Str = *const c_char;
 type Handle = *mut c_void;
+type AbortCallback = extern "C" fn(*mut c_void) -> bool;
 
 #[repr(C)]
 struct RawContext {
@@ -73,6 +74,11 @@ unsafe extern "C" {
     fn zenz_open(path: Str, threads: usize, context: usize, out: *mut Handle) -> Str;
     fn zenz_close(engine: Handle);
     fn zenz_reset(engine: Handle);
+    fn zenz_set_abort_callback(
+        engine: Handle,
+        callback: Option<AbortCallback>,
+        user_data: *mut c_void,
+    );
     fn zenz_vocab_size(engine: Handle) -> usize;
     fn zenz_context_size(engine: Handle) -> usize;
     fn zenz_convert(
@@ -167,9 +173,20 @@ unsafe fn check(err: Str) -> Result<(), Error> {
     Err(Error(name.to_str().unwrap_or("UnknownError")))
 }
 
-pub struct Engine(Handle);
+extern "C" fn rust_abort_trampoline(user_data: *mut c_void) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    let cb = unsafe { &mut *(user_data as *mut Box<dyn FnMut() -> bool + Send>) };
+    cb()
+}
 
-// Engine requires `&mut self` for all operations, so moving it across threads is safe.
+pub struct Engine {
+    handle: Handle,
+    abort_cb: Option<*mut Box<dyn FnMut() -> bool + Send>>,
+}
+
+// Engine requires `&mut self` for all mutating operations, and `abort_cb` is `Send`.
 unsafe impl Send for Engine {}
 
 impl Engine {
@@ -177,19 +194,49 @@ impl Engine {
         let path = input(path)?;
         let mut handle = ptr::null_mut();
         unsafe { check(zenz_open(path.as_ptr(), threads, context, &mut handle))? };
-        Ok(Self(handle))
+        Ok(Self {
+            handle,
+            abort_cb: None,
+        })
     }
 
     pub fn vocab_size(&self) -> usize {
-        unsafe { zenz_vocab_size(self.0) }
+        unsafe { zenz_vocab_size(self.handle) }
     }
 
     pub fn context_size(&self) -> usize {
-        unsafe { zenz_context_size(self.0) }
+        unsafe { zenz_context_size(self.handle) }
     }
 
     pub fn reset(&mut self) {
-        unsafe { zenz_reset(self.0) }
+        unsafe { zenz_reset(self.handle) }
+    }
+
+    /// Registers an abort callback polled during inference. Returning `true`
+    /// aborts the current call with `Error("Cancelled")`.
+    pub fn set_abort_callback<F>(&mut self, callback: F)
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        self.clear_abort_callback();
+        let boxed: Box<Box<dyn FnMut() -> bool + Send>> = Box::new(Box::new(callback));
+        let raw = Box::into_raw(boxed);
+        self.abort_cb = Some(raw);
+        unsafe {
+            zenz_set_abort_callback(
+                self.handle,
+                Some(rust_abort_trampoline),
+                raw.cast::<c_void>(),
+            );
+        }
+    }
+
+    /// Clears any previously registered abort callback.
+    pub fn clear_abort_callback(&mut self) {
+        unsafe { zenz_set_abort_callback(self.handle, None, ptr::null_mut()) };
+        if let Some(raw) = self.abort_cb.take() {
+            unsafe { drop(Box::from_raw(raw)) };
+        }
     }
 
     /// The returned text borrows the engine's output buffer.
@@ -206,7 +253,7 @@ impl Engine {
         let mut out = ptr::null();
         unsafe {
             check(zenz_convert(
-                self.0,
+                self.handle,
                 reading.as_ptr(),
                 ctx_ptr,
                 max_tokens,
@@ -239,7 +286,7 @@ impl Engine {
         // Both the strings and their pointer array live through the call.
         unsafe {
             check(zenz_score(
-                self.0,
+                self.handle,
                 reading.as_ptr(),
                 ctx_ptr,
                 pointers.as_ptr(),
@@ -259,7 +306,7 @@ impl Engine {
         let mut count = 0usize;
         unsafe {
             check(zenz_tokenize(
-                self.0,
+                self.handle,
                 text.as_ptr(),
                 tokens.as_mut_ptr(),
                 max_tokens,
@@ -274,7 +321,7 @@ impl Engine {
         let mut bytes = ptr::null();
         let mut len = 0usize;
         unsafe {
-            check(zenz_piece(self.0, token, &mut bytes, &mut len))?;
+            check(zenz_piece(self.handle, token, &mut bytes, &mut len))?;
             Ok(if bytes.is_null() || len == 0 {
                 &[]
             } else {
@@ -288,7 +335,7 @@ impl Engine {
         let mut vocab = 0usize;
         unsafe {
             check(zenz_evaluate(
-                self.0,
+                self.handle,
                 tokens.as_ptr(),
                 tokens.len(),
                 &mut logits,
@@ -305,6 +352,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        unsafe { zenz_close(self.0) }
+        unsafe { zenz_close(self.handle) };
+        if let Some(raw) = self.abort_cb.take() {
+            unsafe { drop(Box::from_raw(raw)) };
+        }
     }
 }

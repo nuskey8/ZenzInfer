@@ -29,6 +29,7 @@ public sealed unsafe class ZenzEngine : IDisposable
     private const int StackCandidateLimit = 64;
 
     private nint _handle;
+    private GCHandle _abortHandle;
 
     public ZenzEngine(string modelPath, int threads = 4, int context = 256)
     {
@@ -71,6 +72,10 @@ public sealed unsafe class ZenzEngine : IDisposable
         {
             NativeMethods.zenz_close(handle);
         }
+        if (_abortHandle.IsAllocated)
+        {
+            _abortHandle.Free();
+        }
     }
 
     private nint GetHandle()
@@ -103,6 +108,30 @@ public sealed unsafe class ZenzEngine : IDisposable
     public void Reset()
     {
         NativeMethods.zenz_reset(GetHandle());
+        GC.KeepAlive(this);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static byte AbortTrampoline(void* userData)
+    {
+        if (userData is null) return 0;
+        var handle = GCHandle.FromIntPtr((nint)userData);
+        return handle.Target is Func<bool> cb && cb() ? (byte)1 : (byte)0;
+    }
+
+    public void SetAbortCallback(Func<bool>? callback)
+    {
+        nint handle = GetHandle();
+        NativeMethods.zenz_set_abort_callback(handle, null, null);
+        if (_abortHandle.IsAllocated)
+        {
+            _abortHandle.Free();
+        }
+        if (callback is not null)
+        {
+            _abortHandle = GCHandle.Alloc(callback);
+            NativeMethods.zenz_set_abort_callback(handle, &AbortTrampoline, (void*)GCHandle.ToIntPtr(_abortHandle));
+        }
         GC.KeepAlive(this);
     }
 

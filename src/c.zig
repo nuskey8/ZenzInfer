@@ -46,6 +46,10 @@ export fn zenz_reset(engine: ?*Engine) void {
     if (engine) |e| e.reset();
 }
 
+export fn zenz_set_abort_callback(engine: ?*Engine, callback: ?zenz.AbortCallback, user_data: ?*anyopaque) void {
+    if (engine) |e| e.setAbortCallback(callback, user_data);
+}
+
 export fn zenz_vocab_size(engine: ?*const Engine) usize {
     return if (engine) |e| e.vocabSize() else 0;
 }

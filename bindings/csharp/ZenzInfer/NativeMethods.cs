@@ -46,6 +46,13 @@ internal static unsafe partial class NativeMethods
     internal static partial void zenz_reset(nint engine);
 
     [LibraryImport(LibraryName)]
+    internal static partial void zenz_set_abort_callback(
+        nint engine,
+        delegate* unmanaged[Cdecl]<void*, byte> callback,
+        void* userData
+    );
+
+    [LibraryImport(LibraryName)]
     internal static partial nuint zenz_vocab_size(nint engine);
 
     [LibraryImport(LibraryName)]

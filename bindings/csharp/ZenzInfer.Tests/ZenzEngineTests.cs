@@ -46,6 +46,14 @@ public class ZenzEngineTests
         await Assert.That(System.Text.Encoding.UTF8.GetString(eosBytes)).IsEqualTo("</s>");
         float[] logits = engine.Evaluate(tokens);
         await Assert.That(logits.Length).IsEqualTo(6000);
+
+        engine.SetAbortCallback(() => true);
+        var cancelEx = await Assert.That(() => engine.Convert("きょうはいいてんきです"))
+            .Throws<ZenzException>();
+        await Assert.That(cancelEx!.ErrorName).IsEqualTo("Cancelled");
+
+        engine.SetAbortCallback(null);
+        await Assert.That(engine.Convert("きょう")).IsEqualTo("今日");
     }
 
     [Test]
