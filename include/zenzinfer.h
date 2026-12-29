@@ -1,6 +1,7 @@
 #ifndef ZENZINFER_H
 #define ZENZINFER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,8 @@ extern "C" {
 #endif
 
 typedef struct zenz_engine zenz_engine;
+
+typedef bool (*zenz_abort_callback)(void *user_data);
 
 typedef struct {
     const char *before;     /* Left context (U+EE02). May be NULL. */
@@ -33,6 +36,12 @@ typedef struct {
 const char *zenz_open(const char *path, size_t threads, size_t context, zenz_engine **out);
 void zenz_close(zenz_engine *engine);
 void zenz_reset(zenz_engine *engine);
+
+/*
+ * Registers an abort callback polled during inference. Returning true aborts
+ * the current call with "Cancelled". Pass NULL to clear.
+ */
+void zenz_set_abort_callback(zenz_engine *engine, zenz_abort_callback callback, void *user_data);
 
 /* Returns vocabulary size or context size (0 if `engine` is NULL). */
 size_t zenz_vocab_size(const zenz_engine *engine);

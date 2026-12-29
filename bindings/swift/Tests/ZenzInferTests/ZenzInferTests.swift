@@ -36,6 +36,13 @@ struct ZenzInferTests {
         #expect(String(bytes: eosBytes, encoding: .utf8) == "</s>")
         let logits = try engine.evaluate(tokens)
         #expect(logits.count == 6000)
+
+        engine.setAbortCallback { true }
+        #expect(throws: ZenzError.engine("Cancelled")) {
+            _ = try engine.convert(reading: "きょうはいいてんきです")
+        }
+        engine.setAbortCallback(nil)
+        #expect(try engine.convert(reading: "きょう") == "今日")
     }
 
     @Test("Invalid thread count throws ZenzError")

@@ -84,8 +84,22 @@ private func withCContext<R>(_ context: ZenzContext?, _ body: (UnsafePointer<zen
     }
 }
 
+private final class AbortCallbackBox {
+    let body: () -> Bool
+    init(_ body: @escaping () -> Bool) {
+        self.body = body
+    }
+}
+
+private func swiftAbortTrampoline(_ userData: UnsafeMutableRawPointer?) -> Bool {
+    guard let userData else { return false }
+    let box = Unmanaged<AbortCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+    return box.body()
+}
+
 public final class ZenzEngine {
     private var handle: OpaquePointer?
+    private var abortBox: UnsafeMutableRawPointer?
 
     public init(modelPath: String, threads: Int = 4, context: Int = 256) throws {
         var ptr: OpaquePointer?
@@ -101,6 +115,22 @@ public final class ZenzEngine {
     deinit {
         if let handle {
             zenz_close(handle)
+        }
+        if let abortBox {
+            Unmanaged<AbortCallbackBox>.fromOpaque(abortBox).release()
+        }
+    }
+
+    public func setAbortCallback(_ callback: (() -> Bool)?) {
+        if let old = abortBox {
+            zenz_set_abort_callback(handle, nil, nil)
+            Unmanaged<AbortCallbackBox>.fromOpaque(old).release()
+            abortBox = nil
+        }
+        if let callback {
+            let ptr = Unmanaged.passRetained(AbortCallbackBox(callback)).toOpaque()
+            abortBox = ptr
+            zenz_set_abort_callback(handle, swiftAbortTrampoline, ptr)
         }
     }
 

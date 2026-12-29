@@ -7,6 +7,8 @@ const runtime = @import("runtime.zig");
 
 const Token = model.Token;
 
+pub const AbortCallback = *const fn (?*anyopaque) callconv(.c) bool;
+
 pub const Core = struct {
     model: model.Model,
     backend: union(enum) { gpt2: gpt2.State, hc4: hc4.State },
@@ -14,6 +16,8 @@ pub const Core = struct {
     logits: [*]f32,
     cached: []Token,
     valid: usize = 0,
+    abort_cb: ?AbortCallback = null,
+    abort_data: ?*anyopaque = null,
 
     pub fn init(self: *Core, allocator: std.mem.Allocator, io: Io, path: []const u8, threads: usize, limit: usize) !void {
         if (threads < 1 or threads > 64) return error.InvalidThreadCount;
@@ -50,8 +54,18 @@ pub const Core = struct {
         }
     }
 
+    pub fn setAbortCallback(self: *Core, cb: ?AbortCallback, data: ?*anyopaque) void {
+        self.abort_cb = cb;
+        self.abort_data = if (cb != null) data else null;
+    }
+
+    pub fn isAborted(self: *const Core) bool {
+        return if (self.abort_cb) |cb| cb(self.abort_data) else false;
+    }
+
     pub fn run(self: *Core, ids: []const Token, first: usize, parents: ?[*]const usize, consumer: anytype) !void {
         std.debug.assert(first < ids.len and ids.len <= self.limit);
+        if (self.isAborted()) return error.Cancelled;
 
         var pos: usize = 0;
         while (pos < @min(first, self.valid) and ids[pos] == self.cached[pos]) {
@@ -61,6 +75,7 @@ pub const Core = struct {
 
         const vocab = self.model.pieces.len;
         while (pos < ids.len) {
+            if (self.isAborted()) return error.Cancelled;
             const end = @min(pos + runtime.max_batch, ids.len);
             switch (self.backend) {
                 inline else => |*backend| backend.forward(ids[0..end], pos, first, parents),
@@ -74,11 +89,20 @@ pub const Core = struct {
                     logits_ptr += vocab;
                 }
             }
+
+            // Keep `cached` and `valid` in sync per microbatch so mid-run cancellation
+            // never leaves KV cache inconsistent.
+            if (parents == null) {
+                @memcpy(self.cached[pos..end], ids[pos..end]);
+                self.valid = end;
+            } else if (end <= first) {
+                @memcpy(self.cached[pos..end], ids[pos..end]);
+                self.valid = end;
+            } else if (pos < first) {
+                @memcpy(self.cached[pos..first], ids[pos..first]);
+                self.valid = first;
+            }
             pos = end;
         }
-
-        // Candidate branches have different paths. Only retain their shared prefix.
-        self.valid = if (parents == null) ids.len else first;
-        @memcpy(self.cached[0..self.valid], ids[0..self.valid]);
     }
 };

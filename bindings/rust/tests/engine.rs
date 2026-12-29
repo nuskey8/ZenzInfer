@@ -54,5 +54,15 @@ fn convert_reset_and_score() -> Result<(), Error> {
     assert_eq!(engine.piece(scores[2].next_token as u16)?, b"</s>");
     let logits = engine.evaluate(&tokens)?;
     assert_eq!(logits.len(), 6000);
+
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag_cb = std::sync::Arc::clone(&flag);
+    engine.set_abort_callback(move || flag_cb.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        engine.convert("きょうはいいてんきです", None, 96),
+        Err(Error("Cancelled"))
+    );
+    engine.clear_abort_callback();
+    assert_eq!(engine.convert("きょう", None, 96)?, "今日");
     Ok(())
 }

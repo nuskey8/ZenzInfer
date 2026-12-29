@@ -77,6 +77,25 @@ test "C ABI conversion, top-k, context, scoring and stack/heap candidate buffers
         try expect(c.zenz_evaluate(engine, &tok_buf, tok_count, &logits_ptr, &vocab_out) == null);
         try expect(vocab_out == 6000 and logits_ptr != null);
 
+        // Abort callback interrupts conversion and recovers cleanly when cleared.
+        const AbortCtx = struct {
+            aborted: bool = true,
+            fn cb(data: ?*anyopaque) callconv(.c) bool {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                return self.aborted;
+            }
+        };
+        var abort_ctx: AbortCtx = .{};
+        c.zenz_set_abort_callback(engine, AbortCtx.cb, &abort_ctx);
+        const cancel_err = c.zenz_convert(engine, "きょうはいいてんきです", null, 96, &text);
+        try expect(cancel_err != null and text == null);
+        try testing.expectEqualStrings("Cancelled", std.mem.span(cancel_err));
+
+        c.zenz_set_abort_callback(engine, null, null);
+        c.zenz_set_abort_callback(null, null, null);
+        try expect(c.zenz_convert(engine, "きょう", null, 96, &text) == null);
+        try testing.expectEqualStrings("今日", std.mem.span(text));
+
         // Exercise both the stack buffer (<= 64) and heap allocation (> 64) paths.
         try expect(c.zenz_convert(engine, "はし", &ctx, 96, &text) == null);
         try expect(c.zenz_score(engine, "はし", null, null, 0, null) == null);

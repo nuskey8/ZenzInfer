@@ -3,6 +3,7 @@ const session = @import("session.zig");
 
 pub const Token = session.Token;
 pub const Context = session.Context;
+pub const AbortCallback = session.AbortCallback;
 pub const Score = session.Score;
 pub const top = session.top;
 pub const Engine = session.Session(@import("inference.zig").Core);
@@ -287,6 +288,32 @@ test "right context, condition tags and long ASCII context budget split" {
         .before = long_ascii ++ "川に",
         .after = "を渡る",
     }, 32));
+}
+
+test "abort callback cancels mid-conversion and preserves KV consistency" {
+    const testing = std.testing;
+    const engine = try testEngine(4);
+    defer engine.destroy();
+
+    const State = struct {
+        calls: usize = 0,
+        limit: usize,
+
+        fn cb(ptr: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.calls += 1;
+            return self.calls >= self.limit;
+        }
+    };
+
+    var st: State = .{ .limit = 2 };
+    engine.setAbortCallback(State.cb, &st);
+    try testing.expectError(error.Cancelled, engine.convert("きょうはいいてんきです", .{}, 96));
+    try testing.expect(st.calls >= 2);
+
+    // Clearing the callback allows normal conversion without poisoning KV cache.
+    engine.setAbortCallback(null, null);
+    try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", .{}, 96));
 }
 
 test "fuzz IME tokenizer, convert, and score on arbitrary inputs" {

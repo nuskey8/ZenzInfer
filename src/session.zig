@@ -3,6 +3,7 @@ const model_mod = @import("model.zig");
 
 pub const Model = model_mod.Model;
 pub const Token = model_mod.Token;
+pub const AbortCallback = *const fn (?*anyopaque) callconv(.c) bool;
 
 const Allocator = std.mem.Allocator;
 
@@ -107,6 +108,10 @@ pub fn Session(comptime Core: type) type {
                 entry.prompt = 0;
                 entry.len = 0;
             }
+        }
+
+        pub fn setAbortCallback(self: *Engine, cb: ?AbortCallback, data: ?*anyopaque) void {
+            self.core.setAbortCallback(cb, data);
         }
 
         pub fn vocabSize(self: *const Engine) usize {
@@ -349,6 +354,7 @@ pub fn Session(comptime Core: type) type {
             var next = verify.next.?;
 
             while (next >= first_normal_token) {
+                if (self.core.isAborted()) return error.Cancelled;
                 if (len == ids.len) return error.ContextFull;
                 ids[len] = next;
                 len += 1;
