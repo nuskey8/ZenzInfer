@@ -24,6 +24,11 @@ pub const Context = struct {
     preference: []const u8 = "",
 };
 
+pub const ConversionResult = struct {
+    text: [:0]const u8,
+    log_probability: f32,
+};
+
 pub const Score = extern struct {
     log_probability: f32 = 0,
     matched_tokens: i32 = 0,
@@ -42,11 +47,20 @@ const Conversion = struct {
     ids: []Token,
     prompt: usize = 0,
     len: usize = 0,
+    log_probability: f32 = 0,
+    has_log_probability: bool = false,
 
     fn output(self: Conversion) []const Token {
         return self.ids[self.prompt..self.len];
     }
 };
+
+fn tokenLogProb(logits: []const f32, best: Token, chosen: Token) f32 {
+    const peak = logits[best];
+    var sum: f64 = 0;
+    for (logits) |v| sum += @exp(@as(f64, v - peak));
+    return (logits[chosen] - peak) - @as(f32, @floatCast(@log(sum)));
+}
 
 pub fn top(logits: []const f32) !Token {
     var best: usize = 0;
@@ -283,10 +297,15 @@ pub fn Session(comptime Core: type) type {
             ids: []Token,
             accepted: usize,
             next: ?Token = null,
+            compute_log_prob: bool = false,
+            log_prob: f32 = 0,
 
             pub fn consume(self: *Verify, i: usize, logits: []const f32) !void {
                 if (self.next != null) return;
                 const best = try top(logits);
+                if (self.compute_log_prob) {
+                    self.log_prob += tokenLogProb(logits, best, best);
+                }
                 if (i + 1 < self.ids.len and self.ids[i + 1] == best) {
                     self.accepted += 1;
                 } else {
@@ -295,9 +314,13 @@ pub fn Session(comptime Core: type) type {
             }
         };
 
-        /// Converts a reading with optional context. Returns a borrowed
-        /// NUL-terminated UTF-8 slice valid until the next conversion on this engine.
-        pub fn convert(self: *Engine, reading: []const u8, ctx: Context, max_tokens: usize) ![:0]const u8 {
+        fn convertImpl(
+            self: *Engine,
+            reading: []const u8,
+            ctx: Context,
+            max_tokens: usize,
+            comptime compute_score: bool,
+        ) !ConversionResult {
             if (max_tokens == 0) return error.InvalidGenerationLimit;
 
             const ids = self.ids;
@@ -312,8 +335,17 @@ pub fn Session(comptime Core: type) type {
 
                 const common = std.mem.findDiff(Token, ids[0..prompt_len], prev.ids[0..prev.prompt]) orelse {
                     if (prev.output().len >= max_tokens) return error.GenerationLimit;
-                    self.promoteRecent(index);
-                    return self.decode(prev.output());
+                    if (!compute_score or prev.has_log_probability) {
+                        self.promoteRecent(index);
+                        return .{
+                            .text = try self.decode(prev.output()),
+                            .log_probability = prev.log_probability,
+                        };
+                    }
+                    draft_len += @min(draft_limit - prompt_len, prev.output().len);
+                    @memcpy(ids[prompt_len..draft_len], prev.output()[0 .. draft_len - prompt_len]);
+                    append_kana = false;
+                    break;
                 };
                 if (index != 0) continue;
 
@@ -332,7 +364,11 @@ pub fn Session(comptime Core: type) type {
                 }
             }
 
-            var verify: Verify = .{ .ids = ids[0..draft_len], .accepted = prompt_len };
+            var verify: Verify = .{
+                .ids = ids[0..draft_len],
+                .accepted = prompt_len,
+                .compute_log_prob = compute_score,
+            };
             try self.core.run(verify.ids, prompt_len - 1, null, &verify);
 
             // If just one kanji changed, verify its trailing kana in the same pass.
@@ -352,6 +388,7 @@ pub fn Session(comptime Core: type) type {
             var len = verify.accepted;
             self.core.valid = len;
             var next = verify.next.?;
+            var total_log_prob = verify.log_prob;
 
             while (next >= first_normal_token) {
                 if (self.core.isAborted()) return error.Cancelled;
@@ -365,14 +402,21 @@ pub fn Session(comptime Core: type) type {
                 {
                     const last = pieces[next];
                     if (last.len == 1 and last[0] >= 0x80 and last[0] <= 0x88) {
-                        return self.decode(ids[prompt_len .. len - 3]);
+                        return .{
+                            .text = try self.decode(ids[prompt_len .. len - 3]),
+                            .log_probability = total_log_prob,
+                        };
                     }
                 }
 
                 if (len - prompt_len >= max_tokens) return error.GenerationLimit;
 
                 try self.core.run(ids[0..len], len - 1, null, null);
-                next = try top(self.core.logits[0..pieces.len]);
+                const logits = self.core.logits[0..pieces.len];
+                next = try top(logits);
+                if (compute_score) {
+                    total_log_prob += tokenLogProb(logits, next, next);
+                }
             }
 
             const text = try self.decode(ids[prompt_len..len]);
@@ -382,7 +426,20 @@ pub fn Session(comptime Core: type) type {
             @memcpy(entry.ids[0..len], ids[0..len]);
             entry.prompt = prompt_len;
             entry.len = len;
-            return text;
+            entry.log_probability = total_log_prob;
+            entry.has_log_probability = compute_score;
+            return .{ .text = text, .log_probability = total_log_prob };
+        }
+
+        /// Converts a reading with optional context. Returns a borrowed
+        /// NUL-terminated UTF-8 slice valid until the next conversion on this engine.
+        pub fn convert(self: *Engine, reading: []const u8, ctx: Context, max_tokens: usize) ![:0]const u8 {
+            return (try self.convertImpl(reading, ctx, max_tokens, false)).text;
+        }
+
+        /// Converts a reading and also returns the cumulative log probability (including EOS).
+        pub fn convertWithScore(self: *Engine, reading: []const u8, ctx: Context, max_tokens: usize) !ConversionResult {
+            return self.convertImpl(reading, ctx, max_tokens, true);
         }
 
         const Scoring = struct {

@@ -25,6 +25,10 @@ struct ZenzInferTests {
         #expect(scores[2].matchedTokens == 1)
         #expect(scores[2].nextToken == 3)
 
+        let scored = try engine.convertWithScore(reading: "はし", context: ctx)
+        #expect(scored.text == "橋")
+        #expect(abs(scored.logProbability - scores[2].logProbability) < 0.02)
+
         let fullCtx = ZenzContext(before: "川に", after: "を渡る", profile: "開発者", topic: "技術", style: "です・ます", preference: "簡潔")
         _ = try engine.convert(reading: "はし", context: fullCtx, maxTokens: 32)
 

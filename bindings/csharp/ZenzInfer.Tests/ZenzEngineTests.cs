@@ -35,6 +35,10 @@ public class ZenzEngineTests
         await Assert.That(scores[2].MatchedTokens).IsEqualTo(1);
         await Assert.That(scores[2].NextToken).IsEqualTo(3);
 
+        ZenzConversionResult scored = engine.ConvertWithScore("はし", context: ctx);
+        await Assert.That(scored.Text).IsEqualTo("橋");
+        await Assert.That(MathF.Abs(scored.LogProbability - scores[2].LogProbability)).IsLessThan(0.02f);
+
         var fullCtx = new ZenzContext(Before: "川に", After: "を渡る", Profile: "開発者", Topic: "技術", Style: "です・ます", Preference: "簡潔");
         _ = engine.Convert("はし", context: fullCtx, maxTokens: 32);
 

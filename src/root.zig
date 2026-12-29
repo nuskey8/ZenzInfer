@@ -3,6 +3,7 @@ const session = @import("session.zig");
 
 pub const Token = session.Token;
 pub const Context = session.Context;
+pub const ConversionResult = session.ConversionResult;
 pub const AbortCallback = session.AbortCallback;
 pub const Score = session.Score;
 pub const top = session.top;
@@ -314,6 +315,33 @@ test "abort callback cancels mid-conversion and preserves KV consistency" {
     // Clearing the callback allows normal conversion without poisoning KV cache.
     engine.setAbortCallback(null, null);
     try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", .{}, 96));
+}
+
+test "convertWithScore matches score on cold, warm-after-convert, and cached hits" {
+    const testing = std.testing;
+    const engine = try testEngine(4);
+    defer engine.destroy();
+
+    // Cold convertWithScore matches score().
+    const conv = try engine.convertWithScore("きょうはいいてんきです", .{}, 96);
+    try testing.expectEqualStrings("今日はいい天気です", conv.text);
+
+    var score_buf: [1]Score = undefined;
+    try engine.score("きょうはいいてんきです", &.{conv.text}, .{}, &score_buf);
+    try testing.expectApproxEqAbs(score_buf[0].log_probability, conv.log_probability, 0.01);
+
+    // Cached convertWithScore hit returns the exact same log_probability.
+    const conv_cached = try engine.convertWithScore("きょうはいいてんきです", .{}, 96);
+    try testing.expectEqualStrings("今日はいい天気です", conv_cached.text);
+    try testing.expectApproxEqAbs(conv.log_probability, conv_cached.log_probability, 0.0001);
+
+    // Warm-after-convert() computes score via draft verification and matches score().
+    const ctx: Context = .{ .before = "川に架かる" };
+    try testing.expectEqualStrings("橋", try engine.convert("はし", ctx, 96));
+    const scored_after_convert = try engine.convertWithScore("はし", ctx, 96);
+    try testing.expectEqualStrings("橋", scored_after_convert.text);
+    try engine.score("はし", &.{"橋"}, ctx, &score_buf);
+    try testing.expectApproxEqAbs(score_buf[0].log_probability, scored_after_convert.log_probability, 0.01);
 }
 
 test "fuzz IME tokenizer, convert, and score on arbitrary inputs" {

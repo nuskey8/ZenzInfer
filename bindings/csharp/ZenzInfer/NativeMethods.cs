@@ -68,6 +68,16 @@ internal static unsafe partial class NativeMethods
     );
 
     [LibraryImport(LibraryName)]
+    internal static partial byte* zenz_convert_with_score(
+        nint engine,
+        byte* reading,
+        NativeZenzContext* context,
+        nuint maxTokens,
+        byte** outText,
+        float* outLogProbability
+    );
+
+    [LibraryImport(LibraryName)]
     internal static partial byte* zenz_score(
         nint engine,
         byte* reading,

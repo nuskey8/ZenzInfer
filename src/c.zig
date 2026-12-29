@@ -80,6 +80,31 @@ export fn zenz_convert(
     return null;
 }
 
+export fn zenz_convert_with_score(
+    engine: ?*Engine,
+    reading: CString,
+    ctx: ?*const CContext,
+    max_tokens: usize,
+    out_text: ?*CString,
+    out_log_probability: ?*f32,
+) CString {
+    const result = out_text orelse return "InvalidArgument";
+    result.* = null;
+    if (out_log_probability) |p| p.* = 0;
+
+    const e = engine orelse return "InvalidArgument";
+    const input = reading orelse return "InvalidArgument";
+
+    const conv = e.convertWithScore(std.mem.span(input), toContext(ctx), max_tokens) catch |err| {
+        return @errorName(err);
+    };
+    if (std.mem.findScalar(u8, conv.text, 0) != null) return "EmbeddedNul";
+
+    result.* = conv.text.ptr;
+    if (out_log_probability) |p| p.* = conv.log_probability;
+    return null;
+}
+
 export fn zenz_score(
     engine: ?*Engine,
     reading: CString,

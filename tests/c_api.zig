@@ -62,6 +62,12 @@ test "C ABI conversion, top-k, context, scoring and stack/heap candidate buffers
         try expect(c.zenz_context_size(engine) == 256);
         try expect(c.zenz_context_size(null) == 0);
 
+        var scored_text: [*c]const u8 = null;
+        var log_prob: f32 = 0;
+        try expect(c.zenz_convert_with_score(engine, "はし", &ctx, 96, &scored_text, &log_prob) == null);
+        try testing.expectEqualStrings("橋", std.mem.span(scored_text));
+        try testing.expectApproxEqAbs(scores[2].log_probability, log_prob, 0.02);
+
         var tok_buf: [64]u16 = undefined;
         var tok_count: usize = 0;
         try expect(c.zenz_tokenize(engine, "\u{ee00}ハシ\u{ee01}", &tok_buf, tok_buf.len, &tok_count) == null);
