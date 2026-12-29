@@ -11,8 +11,8 @@ let cTarget: Target = useLocalBinary
     )
     : .binaryTarget(
         name: "CZenzInfer",
-        url: "https://github.com/nuskey8/ZenzInfer/releases/download/v0.1.0/ZenzInfer.xcframework.zip",
-        checksum: "245ab0e3f7bcc46239d07e3eaddc3fc0b2dd1542a83d5a3aba820f72addf22ef"
+        url: "https://github.com/nuskey8/ZenzInfer/releases/download/v0.2.0/ZenzInfer.xcframework.zip",
+        checksum: "d2fd5a98350986e0d951410da6f106bcaa94f90d5c71c9c6dcc4348cdeaa15a0"
     )
 
 let package = Package(
