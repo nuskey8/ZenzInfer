@@ -21,14 +21,31 @@ fuzz *args:
     zig build test --fuzz -Doptimize=ReleaseSafe "$@"
 
 # Build XCFramework (and release zip + checksum) for SwiftPM
-xcframework: build
-    rm -rf zig-out/ZenzInfer.xcframework zig-out/ZenzInfer.xcframework.zip
-    xcodebuild -create-xcframework \
-        -library zig-out/lib/libzenzinfer.a \
-        -headers include \
-        -output zig-out/ZenzInfer.xcframework
-    ditto -c -k --sequesterRsrc --keepParent zig-out/ZenzInfer.xcframework zig-out/ZenzInfer.xcframework.zip
-    swift package compute-checksum zig-out/ZenzInfer.xcframework.zip
+xcframework:
+    #!/bin/bash
+    set -euo pipefail
+    libs=()
+    for target in aarch64-macos.13.0 aarch64-ios.16.0 aarch64-ios.16.0-simulator; do
+        zig build static -Doptimize=ReleaseFast -Dtarget="$target" -p "zig-out/$target"
+        libs+=(-library "$target/lib/libzenzinfer.a" -headers ../include)
+    done
+    cd zig-out
+    name=ZenzInfer.xcframework
+    rm -rf "$name" "$name.zip"
+    xcodebuild -create-xcframework "${libs[@]}" -output "$name"
+    # Xcode can list the slices in any order. Keep the SwiftPM checksum stable.
+    python3 - <<'PY'
+    import plistlib
+    from pathlib import Path
+    path = Path("ZenzInfer.xcframework/Info.plist")
+    info = plistlib.loads(path.read_bytes())
+    info["AvailableLibraries"].sort(key=lambda lib: lib["LibraryIdentifier"])
+    path.write_bytes(plistlib.dumps(info))
+    PY
+    export TZ=UTC LC_ALL=C
+    find "$name" -type f -exec touch -t 200001010000 {} +
+    find "$name" -type f | sort | zip -q -X -0 "$name.zip" -@
+    swift package compute-checksum "$name.zip" | tee "$name.zip.sha256"
 
 # Run Swift binding tests (Swift Testing)
 test-swift: xcframework
