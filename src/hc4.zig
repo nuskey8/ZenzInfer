@@ -25,6 +25,24 @@ const engram_proj_dim = 32;
 const engram_eps: f32 = 1e-6;
 
 const Vec = @Vector(4, f32);
+const is_aarch64 = @import("builtin").cpu.arch == .aarch64;
+
+inline fn faddp4(a: Vec, b: Vec) Vec {
+    if (is_aarch64) {
+        return asm ("faddp %[r].4s, %[a].4s, %[b].4s"
+            : [r] "=w" (-> Vec),
+            : [a] "w" (a),
+              [b] "w" (b),
+        );
+    }
+    return @shuffle(f32, a, b, @Vector(4, i32){ 0, 2, -1, -3 }) +
+        @shuffle(f32, a, b, @Vector(4, i32){ 1, 3, -2, -4 });
+}
+
+// Horizontally sum four Vec4f accumulators into one Vec4f in 3 faddp instructions.
+inline fn reduce4(a: Vec, b: Vec, c: Vec, d: Vec) Vec {
+    return faddp4(faddp4(a, b), faddp4(c, d));
+}
 
 fn isMoeLayer(index: usize) bool {
     return index == 3 or index == 5 or index == 7;
@@ -202,7 +220,7 @@ fn dot4(comptime n: usize, x: [*]const f32, w: [*]const f16) Vec {
             acc[r] = @mulAdd(Vec, a, b, acc[r]);
         }
     }
-    return .{ @reduce(.Add, acc[0]), @reduce(.Add, acc[1]), @reduce(.Add, acc[2]), @reduce(.Add, acc[3]) };
+    return reduce4(acc[0], acc[1], acc[2], acc[3]);
 }
 
 fn dot(comptime n: usize, x: [*]const f32, w: anytype) f32 {
@@ -294,12 +312,8 @@ const Row = struct {
         }
 
         const scale: Vec = @splat(1 / @sqrt(@reduce(.Add, sq) / (stream_count * width) + epsilon));
-        var read_raw: Vec = undefined;
-        var write_raw: Vec = undefined;
-        inline for (0..stream_count) |g| {
-            read_raw[g] = @reduce(.Add, acc[g]);
-            write_raw[g] = @reduce(.Add, acc[stream_count + g]);
-        }
+        const read_raw = reduce4(acc[0], acc[1], acc[2], acc[3]);
+        const write_raw = reduce4(acc[4], acc[5], acc[6], acc[7]);
 
         const rb: Vec = router.bias[0..stream_count].*;
         const wb: Vec = router.bias[stream_count..][0..stream_count].*;
@@ -378,7 +392,7 @@ fn attentionGqa4(
                 d2 = @mulAdd(Vec, q[2 * head_dim + l * 4 ..][0..4].*, kv_v, d2);
                 d3 = @mulAdd(Vec, q[3 * head_dim + l * 4 ..][0..4].*, kv_v, d3);
             }
-            const sc: Vec = .{ @reduce(.Add, d0), @reduce(.Add, d1), @reduce(.Add, d2), @reduce(.Add, d3) };
+            const sc = reduce4(d0, d1, d2, d3);
             const scaled = sc * attn_scale;
             scores[i] = scaled;
             peak = @max(peak, scaled);
@@ -437,7 +451,7 @@ fn attentionGqa4(
                 d2 = @mulAdd(Vec, q[2 * head_dim + l * 4 ..][0..4].*, kv_v, d2);
                 d3 = @mulAdd(Vec, q[3 * head_dim + l * 4 ..][0..4].*, kv_v, d3);
             }
-            const sc: Vec = .{ @reduce(.Add, d0), @reduce(.Add, d1), @reduce(.Add, d2), @reduce(.Add, d3) };
+            const sc = reduce4(d0, d1, d2, d3);
             const scaled = sc * attn_scale;
             scores[i] = scaled;
             peak = @max(peak, scaled);

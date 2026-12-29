@@ -23,6 +23,7 @@ const Vec4i16 = @Vector(4, i16);
 pub const Activation = struct {
     q: [16]Vec16i8,
     sums: [16]i16,
+    pair_sums: [8]i16,
     scale: f32,
 };
 
@@ -126,6 +127,9 @@ pub fn quantize(x: [*]const f32, out: []Activation) void {
             q.* = @truncate(rounded);
             act.sums[i] = @reduce(.Add, @as(@Vector(16, i16), q.*));
         }
+        inline for (0..8) |k| {
+            act.pair_sums[k] = act.sums[2 * k] + act.sums[2 * k + 1];
+        }
     }
 }
 
@@ -196,6 +200,9 @@ pub fn geluQuantize(input: [*]const f32, out: []Activation) void {
             q.* = @truncate(@as(@Vector(16, i32), @bitCast(rounded)));
             act.sums[i] = @reduce(.Add, @as(@Vector(16, i16), q.*));
         }
+        inline for (0..8) |k| {
+            act.pair_sums[k] = act.sums[2 * k] + act.sums[2 * k + 1];
+        }
     }
 }
 
@@ -246,8 +253,36 @@ inline fn dotGroup(comptime five: bool, comptime start: usize, w: [*]const u8, x
     return pairwiseAdd(pairwiseAdd(v[0], v[1]), pairwiseAdd(v[2], v[3]));
 }
 
-// Each lane of a dot product accumulates one token, reusing the same weights.
-inline fn dotTile(comptime index: usize, x: *const Pack, w: Vec16i8, init: Vec4i) Vec4i {
+inline fn dotTile(comptime index: usize, comptime split: bool, x: *const Pack, w: Vec16i8, init: Vec4i) Vec4i {
+    if (split) {
+        var acc0 = init;
+        var acc1: Vec4i = @splat(0);
+        acc0 = asm ("sdot %[r].4s, %[x].16b, %[w].4b[0]"
+            : [r] "=w" (-> Vec4i),
+            : [sum] "0" (acc0),
+              [x] "w" (x.q[index * 4 + 0]),
+              [w] "w" (w),
+        );
+        acc1 = asm ("sdot %[r].4s, %[x].16b, %[w].4b[1]"
+            : [r] "=w" (-> Vec4i),
+            : [sum] "0" (acc1),
+              [x] "w" (x.q[index * 4 + 1]),
+              [w] "w" (w),
+        );
+        acc0 = asm ("sdot %[r].4s, %[x].16b, %[w].4b[2]"
+            : [r] "=w" (-> Vec4i),
+            : [sum] "0" (acc0),
+              [x] "w" (x.q[index * 4 + 2]),
+              [w] "w" (w),
+        );
+        acc1 = asm ("sdot %[r].4s, %[x].16b, %[w].4b[3]"
+            : [r] "=w" (-> Vec4i),
+            : [sum] "0" (acc1),
+              [x] "w" (x.q[index * 4 + 3]),
+              [w] "w" (w),
+        );
+        return acc0 + acc1;
+    }
     var acc = init;
     inline for (0..4) |lane| {
         acc = asm ("sdot %[r].4s, %[x].16b, %[w].4b[" ++ "0123"[lane .. lane + 1] ++ "]"
@@ -277,7 +312,7 @@ pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) 
                     inputs[j] = src;
                     packed_tile.scale[j] = src.scale;
                     inline for (0..8) |k| {
-                        packed_tile.sums[k][j] = src.sums[2 * k] + src.sums[2 * k + 1];
+                        packed_tile.sums[k][j] = src.pair_sums[k];
                     }
                 }
 
@@ -333,13 +368,18 @@ noinline fn prefill(
 
                 inline for (0..tile_count) |i| {
                     const tile = &base[i];
-                    const a = dotTile(2 * g, tile, lo, @splat(0));
+                    const split = tile_count <= 2;
+                    const a = dotTile(2 * g, split, tile, lo, @splat(0));
                     if (five) {
-                        acc[i] += dotTile(2 * g + 1, tile, hi, a) * @as(Vec4i, @splat(sc.s[g]));
+                        const total = if (split)
+                            a + dotTile(2 * g + 1, true, tile, hi, @splat(0))
+                        else
+                            dotTile(2 * g + 1, false, tile, hi, a);
+                        acc[i] += total * @as(Vec4i, @splat(sc.s[g]));
                         sub[i] += @as(Vec4i, tile.sums[g]) * @as(Vec4i, @splat(sc.m[g]));
                     } else {
                         acc[i] += a * @as(Vec4i, @splat(scale6(block_ptr, 2 * g)));
-                        acc[i] += dotTile(2 * g + 1, tile, hi, @splat(0)) * @as(Vec4i, @splat(scale6(block_ptr, 2 * g + 1)));
+                        acc[i] += dotTile(2 * g + 1, split, tile, hi, @splat(0)) * @as(Vec4i, @splat(scale6(block_ptr, 2 * g + 1)));
                     }
                 }
             }
@@ -453,10 +493,9 @@ noinline fn rows(
                 const sum = dotBlock(five, block_ptr, act, sc);
                 var v = d * @as(f32, @floatFromInt(sum));
                 if (five) {
-                    var sub: i32 = 0;
-                    inline for (0..8) |i| {
-                        sub += @as(i32, sc.m[i]) * (act.sums[2 * i] + act.sums[2 * i + 1]);
-                    }
+                    const m_vec: @Vector(8, i16) = sc.m;
+                    const p_vec: @Vector(8, i16) = act.pair_sums;
+                    const sub = @reduce(.Add, @as(@Vector(8, i32), m_vec) * @as(@Vector(8, i32), p_vec));
                     v = @mulAdd(f32, -loadHalf(block_ptr + 2), @floatFromInt(sub), v);
                 }
                 sums[j] = @mulAdd(f32, v, act.scale, sums[j]);
@@ -467,6 +506,67 @@ noinline fn rows(
         inline for (0..token_count) |j| {
             out[j * w.rows + row] = bias + sums[j];
         }
+    }
+}
+
+// Four output rows share each input block load and vectorize scaling/FMA for 1-token decode.
+noinline fn rows1x4(
+    comptime five: bool,
+    layer: Linear,
+    x: [*]const Activation,
+    out: [*]f32,
+    begin: usize,
+    end: usize,
+) void {
+    const w = layer.weight;
+    const stride = w.cols / block_elements;
+    const block_bytes = if (five) q5_k_block_bytes else q6_k_block_bytes;
+    const row_bytes = stride * block_bytes;
+
+    var row = begin;
+    while (row + 4 <= end) : (row += 4) {
+        var acc_f: Vec4f = @splat(0);
+        var w_ptrs: [4][*]const u8 = undefined;
+        inline for (0..4) |j| {
+            w_ptrs[j] = w.data + (row + j) * row_bytes;
+        }
+
+        for (0..stride) |b| {
+            const act = &x[b];
+            const pair_sums: @Vector(8, i32) = if (five) @as(@Vector(8, i16), act.pair_sums) else undefined;
+            var dots: [4]i32 = undefined;
+            var subs: [4]i32 = undefined;
+            var ds: [4]f16 = undefined;
+            var dmins: [4]f16 = undefined;
+
+            for (0..4) |j| {
+                const bp = w_ptrs[j];
+                w_ptrs[j] = bp + block_bytes;
+                const sc = if (five) scales5(bp) else undefined;
+                ds[j] = loadUnaligned(f16, bp + (if (five) 0 else 208));
+                dots[j] = dotBlock(five, bp, act, sc);
+                if (five) {
+                    dmins[j] = loadUnaligned(f16, bp + 2);
+                    const m_vec: @Vector(8, i32) = @as(@Vector(8, i16), sc.m);
+                    subs[j] = @reduce(.Add, m_vec * pair_sums);
+                }
+            }
+
+            var v = @as(Vec4f, @floatCast(@as(@Vector(4, f16), ds))) * @as(Vec4f, @floatFromInt(@as(Vec4i, dots)));
+            if (five) {
+                v = @mulAdd(Vec4f, -@as(Vec4f, @floatCast(@as(@Vector(4, f16), dmins))), @floatFromInt(@as(Vec4i, subs)), v);
+            }
+            acc_f = @mulAdd(Vec4f, v, splat4(act.scale), acc_f);
+        }
+
+        if (layer.bias) |bias| {
+            acc_f += loadUnaligned(Vec4f, bias + row);
+        }
+        out[row..][0..4].* = acc_f;
+    }
+
+    if (row < end) {
+        rows(five, 1, layer, x, out, row, end);
     }
 }
 
@@ -503,7 +603,9 @@ pub fn multiply(
                         9...12 => prefill(five, 3, layer, tile_ptr, dst, begin, end, n),
                         else => prefill(five, 4, layer, tile_ptr, dst, begin, end, n),
                     }
-                } else if (!dotprod and n == 4) {
+                } else if (dotprod) {
+                    rows1x4(five, layer, act, dst, begin, end);
+                } else if (n == 4) {
                     rows(five, 4, layer, act, dst, begin, end);
                 } else {
                     rows(five, 1, layer, act, dst, begin, end);
