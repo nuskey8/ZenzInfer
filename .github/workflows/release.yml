@@ -64,6 +64,8 @@ jobs:
           cp include/zenzinfer.h "dist/${{ matrix.rid }}/"
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            mkdir -p dist/win-x64/bin
+            cp zig-out/bin/zenzinfer.lib dist/win-x64/bin/
             7z a "dist/zenzinfer-${{ matrix.rid }}.zip" "./dist/${{ matrix.rid }}/*"
           else
             tar -czf "dist/zenzinfer-${{ matrix.rid }}.tar.gz" -C "dist/${{ matrix.rid }}" .
@@ -89,33 +91,25 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Build macOS ARM64 static library
-        run: zig build -Doptimize=ReleaseFast -Dtarget=aarch64-macos
+      - uses: extractions/setup-just@v3
 
-      - name: Create XCFramework archive and checksum
+      - name: Build and verify SwiftPM archive
         run: |
-          mkdir -p dist
-          xcodebuild -create-xcframework \
-            -library zig-out/lib/libzenzinfer.a \
-            -headers include \
-            -output zig-out/ZenzInfer.xcframework
-          ditto -c -k --sequesterRsrc --keepParent \
-            zig-out/ZenzInfer.xcframework \
-            dist/ZenzInfer.xcframework.zip
-          swift package compute-checksum dist/ZenzInfer.xcframework.zip \
-            > dist/ZenzInfer.xcframework.zip.sha256
+          just xcframework
+          grep -F "/download/$GITHUB_REF_NAME/ZenzInfer.xcframework.zip" Package.swift
+          grep -F "checksum: \"$(cat zig-out/ZenzInfer.xcframework.zip.sha256)\"" Package.swift
 
       - name: Upload XCFramework artifact
         uses: actions/upload-artifact@v4
         with:
           name: xcframework
           path: |
-            dist/ZenzInfer.xcframework.zip
-            dist/ZenzInfer.xcframework.zip.sha256
+            zig-out/ZenzInfer.xcframework.zip
+            zig-out/ZenzInfer.xcframework.zip.sha256
 
   pack-nuget:
     name: Pack & push NuGet
-    needs: [build-native]
+    needs: [build-native, build-xcframework]
     runs-on: ubuntu-latest
     permissions:
       id-token: write

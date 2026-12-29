@@ -49,15 +49,9 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Build native library
-        run: zig build -Doptimize=ReleaseFast
+      - uses: extractions/setup-just@v3
 
-      - name: Create XCFramework
-        run: |
-          xcodebuild -create-xcframework \
-            -library zig-out/lib/libzenzinfer.a \
-            -headers include \
-            -output zig-out/ZenzInfer.xcframework
+      - run: just xcframework
 
       - name: Run Swift Testing
         env:
