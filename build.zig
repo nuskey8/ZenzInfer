@@ -52,8 +52,11 @@ pub fn build(b: *std.Build) void {
         .root_module = createDependentModule(b, "src/c.zig", target, optimize, engine),
         .use_llvm = true,
     });
+    if (target.result.os.tag.isDarwin() and optimize == .fast) c_lib.root_module.strip = true;
     c_lib.installHeader(b.path("include/zenzinfer.h"), "zenzinfer.h");
-    b.installArtifact(c_lib);
+    const install_static = b.addInstallArtifact(c_lib, .{});
+    b.getInstallStep().dependOn(&install_static.step);
+    b.step("static", "Build the static C library").dependOn(&install_static.step);
 
     const c_shared = b.addLibrary(.{
         .name = "zenzinfer",
@@ -61,7 +64,9 @@ pub fn build(b: *std.Build) void {
         .root_module = createDependentModule(b, "src/c.zig", target, optimize, engine),
         .use_llvm = true,
     });
-    b.installArtifact(c_shared);
+    b.getInstallStep().dependOn(&b.addInstallArtifact(c_shared, .{
+        .implib_dir = if (target.result.os.tag == .windows) .{ .override = .bin } else .default,
+    }).step);
 
     const check = b.step("test", "Run unit, IME and C ABI tests");
 
