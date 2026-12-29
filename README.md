@@ -1,5 +1,9 @@
 # ZenzInfer
 
+A fast inference engine specialized for zenz-v3.2/3.5 (a neural language model for Japanese IMEs)
+
+## 概要
+
 ZenzInferは日本語IME向けモデル、zenzに特化した推論エンジンです。zenz-v3.2/3.5系のモデルと日本語IME向けのユースケースに最適化されており、llama.cppに比べて1.7〜3.0倍ほど高速に動作します。また、メモリ消費も少なくなるように設計されています。
 
 推論エンジン本体はゼロ依存のZigで実装されているほか、C APIやSwift/C#向けのバインディングを提供しています。
