@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     var kernel_target = target;
-    if (target.result.os.tag == .macos and target.result.cpu.has(.aarch64, .dotprod)) {
+    if (target.result.os.tag.isDarwin() and target.result.cpu.has(.aarch64, .dotprod)) {
         // Apple CPU tuning inserts many prefetches and spills in unrolled SDOT loops.
         var query = target.query;
         query.cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic };
