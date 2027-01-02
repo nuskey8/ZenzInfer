@@ -647,21 +647,70 @@ noinline fn rows1x4Avx2(
             var dot_vecs: [4]Vec8i = @splat(@splat(0));
             var corr: Vec4i = @splat(0);
 
-            inline for (0..8) |g| {
-                const values = loadUnaligned(Vec32u8, &act.q[2 * g]);
-                inline for (0..4) |j| {
-                    const bp = w_ptrs[j];
-                    const q = avx2Unpack32(five, g, bp);
-                    const lo_scale: i16 = if (five)
-                        if (g < 4) bp[4 + g] & 63 else (bp[8 + g] & 15) | ((bp[g] >> 6) << 4)
-                    else
-                        scale6(bp, 2 * g);
-                    const hi_scale: i16 = if (five) lo_scale else scale6(bp, 2 * g + 1);
-                    const scale: Vec16i16 = @bitCast([2]@Vector(8, i16){ @splat(lo_scale), @splat(hi_scale) });
+            if (five) {
+                const m_lo: Vec32u8 = @splat(15);
+                const m_hi: Vec32u8 = @splat(16);
+                // Process 2 groups per iteration so LLVM keeps live YMM vectors within 16 regs.
+                for (0..4) |pair| {
+                    const g0 = 2 * pair;
+                    const g1 = 2 * pair + 1;
+                    const v0 = loadUnaligned(Vec32u8, &act.q[2 * g0]);
+                    const v1 = loadUnaligned(Vec32u8, &act.q[2 * g1]);
+                    const shift0: @Vector(32, u3) = @splat(@intCast(g0));
+                    const shift1: @Vector(32, u3) = @splat(@intCast(g1));
 
-                    dot_vecs[j] = avx2DotScaleAcc(dot_vecs[j], q, values, scale);
-                    if (!five) {
-                        corr[j] += 32 * (@as(i32, lo_scale) * act.sums[2 * g] + @as(i32, hi_scale) * act.sums[2 * g + 1]);
+                    inline for (0..4) |j| {
+                        const bp = w_ptrs[j];
+                        const ql = loadUnaligned(Vec32u8, bp + 48 + pair * 32);
+                        const qh = loadUnaligned(Vec32u8, bp + 16);
+
+                        const q0 = (ql & m_lo) | (((qh >> shift0) << @splat(4)) & m_hi);
+                        const s0: i16 = if (pair < 2)
+                            bp[4 + g0] & 63
+                        else
+                            (bp[8 + g0] & 15) | ((bp[g0] >> 6) << 4);
+                        dot_vecs[j] = avx2DotScaleAcc(dot_vecs[j], q0, v0, @splat(s0));
+
+                        const q1 = (ql >> @splat(4)) | (((qh >> shift1) << @splat(4)) & m_hi);
+                        const s1: i16 = if (pair < 2)
+                            bp[4 + g1] & 63
+                        else
+                            (bp[8 + g1] & 15) | ((bp[g1] >> 6) << 4);
+                        dot_vecs[j] = avx2DotScaleAcc(dot_vecs[j], q1, v1, @splat(s1));
+                    }
+                }
+            } else {
+                const m_lo: Vec32u8 = @splat(15);
+                const m_hi: Vec32u8 = @splat(48);
+                // Process each 128-element half sequentially; each half reads disjoint ql0/ql1/qh.
+                for (0..2) |half| {
+                    const g_base = half * 4;
+                    const v0 = loadUnaligned(Vec32u8, &act.q[2 * (g_base + 0)]);
+                    const v1 = loadUnaligned(Vec32u8, &act.q[2 * (g_base + 1)]);
+                    const v2 = loadUnaligned(Vec32u8, &act.q[2 * (g_base + 2)]);
+                    const v3 = loadUnaligned(Vec32u8, &act.q[2 * (g_base + 3)]);
+
+                    inline for (0..4) |j| {
+                        const bp = w_ptrs[j];
+                        const ql0 = loadUnaligned(Vec32u8, bp + half * 64);
+                        const ql1 = loadUnaligned(Vec32u8, bp + half * 64 + 32);
+                        const qh = loadUnaligned(Vec32u8, bp + 128 + half * 32);
+
+                        const q0 = (ql0 & m_lo) | ((qh << @splat(4)) & m_hi);
+                        const q1 = (ql1 & m_lo) | ((qh << @splat(2)) & m_hi);
+                        const q2 = (ql0 >> @splat(4)) | (qh & m_hi);
+                        const q3 = (ql1 >> @splat(4)) | ((qh >> @splat(2)) & m_hi);
+
+                        const qs = [4]Vec32u8{ q0, q1, q2, q3 };
+                        const vs = [4]Vec32u8{ v0, v1, v2, v3 };
+                        inline for (0..4) |sub| {
+                            const g = g_base + sub;
+                            const lo_scale = scale6(bp, 2 * g);
+                            const hi_scale = scale6(bp, 2 * g + 1);
+                            const scale: Vec16i16 = @bitCast([2]@Vector(8, i16){ @splat(lo_scale), @splat(hi_scale) });
+                            dot_vecs[j] = avx2DotScaleAcc(dot_vecs[j], qs[sub], vs[sub], scale);
+                            corr[j] += 32 * (@as(i32, lo_scale) * act.sums[2 * g] + @as(i32, hi_scale) * act.sums[2 * g + 1]);
+                        }
                     }
                 }
             }
