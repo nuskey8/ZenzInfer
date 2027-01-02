@@ -36,21 +36,18 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(googlebenchmark azookey_llama)
 
 get_filename_component(ZENZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-set(ZENZ_LIB "${CMAKE_CURRENT_BINARY_DIR}/libzenzinfer${CMAKE_STATIC_LIBRARY_SUFFIX}")
-
-set(ZENZ_CPU_FLAGS "")
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    set(ZENZ_CPU_FLAGS "-mcpu=generic+dotprod+fullfp16+lse")
+set(ZENZ_INSTALL "${CMAKE_CURRENT_BINARY_DIR}/zenz-install")
+set(ZENZ_LIB "${ZENZ_INSTALL}/lib/libzenzinfer${CMAKE_STATIC_LIBRARY_SUFFIX}")
+if(WIN32)
+    set(ZENZ_LIB "${ZENZ_INSTALL}/lib/zenzinfer${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endif()
 
 add_custom_command(
     OUTPUT "${ZENZ_LIB}"
-    COMMAND zig build-lib -OReleaseFast -fllvm -lc ${ZENZ_CPU_FLAGS}
-        --dep zenzinfer
-        -Mroot=${ZENZ_ROOT}/src/c.zig
-        -Mzenzinfer=${ZENZ_ROOT}/src/root.zig
-        -femit-bin=${ZENZ_LIB}
+    COMMAND zig build static -Doptimize=ReleaseFast --prefix "${ZENZ_INSTALL}"
+    WORKING_DIRECTORY "${ZENZ_ROOT}"
     DEPENDS
+        "${ZENZ_ROOT}/build.zig"
         "${ZENZ_ROOT}/src/c.zig"
         "${ZENZ_ROOT}/src/root.zig"
         "${ZENZ_ROOT}/src/gguf.zig"
@@ -59,6 +56,7 @@ add_custom_command(
         "${ZENZ_ROOT}/src/hc4.zig"
         "${ZENZ_ROOT}/src/model.zig"
         "${ZENZ_ROOT}/src/kernels.zig"
+        "${ZENZ_ROOT}/src/kernels_isa.zig"
         "${ZENZ_ROOT}/src/inference.zig"
         "${ZENZ_ROOT}/src/session.zig"
     COMMENT "Building ZenzInfer C API static library"

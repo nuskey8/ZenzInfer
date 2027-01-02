@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const kernels = @import("kernels.zig");
 const isa_options = @import("isa_options");
@@ -57,13 +58,14 @@ fn packImpl(
 }
 
 comptime {
+    const vis: @import("std").builtin.SymbolVisibility = if (builtin.os.tag == .windows) .default else .hidden;
     if (isa_options.export_multiply) {
-        @export(&multiplyImpl, .{ .name = isa_options.multiply_symbol });
+        @export(&multiplyImpl, .{ .name = isa_options.multiply_symbol, .visibility = vis });
     }
     if (isa_options.export_multiply_q8) {
-        @export(&multiplyQ8Impl, .{ .name = isa_options.multiply_q8_symbol });
+        @export(&multiplyQ8Impl, .{ .name = isa_options.multiply_q8_symbol, .visibility = vis });
     }
     if (isa_options.export_pack) {
-        @export(&packImpl, .{ .name = isa_options.pack_symbol });
+        @export(&packImpl, .{ .name = isa_options.pack_symbol, .visibility = vis });
     }
 }
