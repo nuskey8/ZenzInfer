@@ -464,7 +464,11 @@ fn attentionGqa4(
             }
         }
     } else {
-        for (0..last + 1) |i| {
+        // Match the reverse traversal order of the `parents != null` branch for bit-exact parity.
+        var idx = last + 1;
+        while (idx != 0) {
+            idx -= 1;
+            const i = idx;
             const key = kv + 2 * i * kv_width;
             var d0: Vec = @splat(0);
             var d1: Vec = @splat(0);
@@ -484,18 +488,22 @@ fn attentionGqa4(
         }
 
         var total: Vec = @splat(0);
-        for (0..last + 1) |i| {
-            const w = kernels.exp4(scores[i] - peak);
-            scores[i] = w;
+        idx = last + 1;
+        while (idx != 0) {
+            idx -= 1;
+            const w = kernels.exp4(scores[idx] - peak);
+            scores[idx] = w;
             total += w;
         }
 
         const inv_total: Vec = @as(Vec, @splat(1)) / total;
         inline for (0..2) |half| {
             var sums: [gqa_group][head_dim / 8]Vec = @splat(@splat(@splat(0)));
-            for (0..last + 1) |i| {
-                const w = scores[i];
-                const value = kv + (2 * i + 1) * kv_width + half * (head_dim / 2);
+            idx = last + 1;
+            while (idx != 0) {
+                idx -= 1;
+                const w = scores[idx];
+                const value = kv + (2 * idx + 1) * kv_width + half * (head_dim / 2);
                 const w0: Vec = @splat(w[0]);
                 const w1: Vec = @splat(w[1]);
                 const w2: Vec = @splat(w[2]);

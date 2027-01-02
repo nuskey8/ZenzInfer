@@ -1,6 +1,8 @@
 const std = @import("std");
-const cpu = @import("builtin").cpu;
+const builtin = @import("builtin");
+const cpu = builtin.cpu;
 const gguf = @import("gguf.zig");
+const dispatch_options = @import("dispatch_options");
 
 const Matrix = gguf.Matrix;
 const Q8 = gguf.Q8;
@@ -32,11 +34,182 @@ pub const Activation = struct {
     scale: f32,
 };
 
-pub const Pack = if (dotprod) struct {
+pub const Pack = if (cpu.arch == .aarch64) struct {
     q: [64]Vec16i8,
     sums: [8]Vec4i16,
     scale: Vec4f,
 } else void;
+
+comptime {
+    std.debug.assert(@offsetOf(Activation, "q") == 0);
+    std.debug.assert(@sizeOf(Activation) == 320);
+    std.debug.assert(@offsetOf(Q8Row, "q") == 0);
+    std.debug.assert(@sizeOf(Q8Row) == 576);
+}
+
+const X86Tier = enum(u8) { uninit = 0, base = 1, avx2 = 2, avxvnni = 3 };
+var cached_x86_tier: std.atomic.Value(u8) = .init(0);
+
+fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf),
+    );
+    return .{ eax, ebx, ecx, edx };
+}
+
+fn xgetbv(xcr: u32) u64 {
+    var lo: u32 = undefined;
+    var hi: u32 = undefined;
+    asm volatile ("xgetbv"
+        : [lo] "={eax}" (lo),
+          [hi] "={edx}" (hi),
+        : [xcr] "{ecx}" (xcr),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
+fn detectX86Tier() X86Tier {
+    if (comptime cpu.arch != .x86_64) return .base;
+    const val = cached_x86_tier.load(.monotonic);
+    if (val != 0) return @fromBackingInt(@intCast(val));
+
+    var tier: X86Tier = .base;
+    const leaf0 = cpuid(0, 0);
+    if (leaf0[0] >= 7) {
+        const leaf1 = cpuid(1, 0);
+        const need_ecx1: u32 = (1 << 12) | (1 << 27) | (1 << 28) | (1 << 29); // FMA, OSXSAVE, AVX, F16C
+        if ((leaf1[2] & need_ecx1) == need_ecx1 and (xgetbv(0) & 0x6) == 0x6) {
+            const leaf7 = cpuid(7, 0);
+            if ((leaf7[1] & (1 << 5)) != 0) { // AVX2
+                tier = .avx2;
+                if (leaf7[0] >= 1) {
+                    const leaf7_1 = cpuid(7, 1);
+                    if ((leaf7_1[0] & (1 << 4)) != 0) { // AVX-VNNI
+                        tier = .avxvnni;
+                    }
+                }
+            }
+        }
+    }
+    cached_x86_tier.store(@backingInt(tier), .monotonic);
+    return tier;
+}
+
+const ArmTier = enum(u8) { uninit = 0, base = 1, dotprod = 2 };
+var cached_arm_tier: std.atomic.Value(u8) = .init(0);
+
+fn detectArmDotprod() bool {
+    if (comptime cpu.arch != .aarch64) return false;
+    if (dotprod) return true;
+    const val = cached_arm_tier.load(.monotonic);
+    if (val != 0) return val == @backingInt(ArmTier.dotprod);
+
+    var has_dp = false;
+    switch (builtin.os.tag) {
+        .linux => {
+            const getauxval = struct {
+                extern "c" fn getauxval(kind: c_ulong) c_ulong;
+            }.getauxval;
+            const at_hwcap: c_ulong = 16; // AT_HWCAP
+            has_dp = (getauxval(at_hwcap) & (1 << 20)) != 0; // HWCAP_ASIMDDP
+        },
+        .windows => {
+            const IsProcessorFeaturePresent = struct {
+                extern "kernel32" fn IsProcessorFeaturePresent(feature: u32) callconv(.winapi) i32;
+            }.IsProcessorFeaturePresent;
+            has_dp = IsProcessorFeaturePresent(43) != 0; // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+        },
+        .macos, .ios => {
+            var flag: c_int = 0;
+            var len: usize = @sizeOf(c_int);
+            if (std.c.sysctlbyname("hw.optional.arm.FEAT_DotProd", &flag, &len, null, 0) == 0) {
+                has_dp = flag != 0;
+            }
+        },
+        else => {},
+    }
+    cached_arm_tier.store(@backingInt(if (has_dp) ArmTier.dotprod else ArmTier.base), .monotonic);
+    return has_dp;
+}
+
+const DispatchExterns = struct {
+    extern fn zenz_k_multiply_avx2(
+        data: [*]const u8,
+        five: bool,
+        cols: usize,
+        rows: usize,
+        bias: ?[*]const f32,
+        x: *const anyopaque,
+        tiles: ?*const anyopaque,
+        out: [*]f32,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_multiply_q8_avx2(
+        weights: [*]const Q8,
+        inputs: *const anyopaque,
+        blocks: usize,
+        out: [*]f32,
+        out_stride: usize,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_multiply_q8_avxvnni(
+        weights: [*]const Q8,
+        inputs: *const anyopaque,
+        blocks: usize,
+        out: [*]f32,
+        out_stride: usize,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_pack_dotprod(
+        x: *const anyopaque,
+        dst: *anyopaque,
+        tokens: usize,
+        stride: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_multiply_dotprod(
+        data: [*]const u8,
+        five: bool,
+        cols: usize,
+        rows: usize,
+        bias: ?[*]const f32,
+        x: *const anyopaque,
+        tiles: ?*const anyopaque,
+        out: [*]f32,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_multiply_q8_dotprod(
+        weights: [*]const Q8,
+        inputs: *const anyopaque,
+        blocks: usize,
+        out: [*]f32,
+        out_stride: usize,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+};
 
 const Scales5 = struct {
     s: [8]i16,
@@ -303,7 +476,7 @@ inline fn dotTile(comptime index: usize, comptime split: bool, x: *const Pack, w
     return acc;
 }
 
-pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) void {
+pub fn packLocal(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) void {
     if (!dotprod) return;
 
     // Up to four four-token tiles share each decoded weight block.
@@ -341,6 +514,16 @@ pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) 
             }
         }
     }
+}
+
+pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) void {
+    if (comptime dispatch_options.arm_dotprod) {
+        if (detectArmDotprod()) {
+            DispatchExterns.zenz_k_pack_dotprod(x, dst, tokens, stride);
+            return;
+        }
+    }
+    packLocal(x, dst, tokens, stride);
 }
 
 // Separate specializations keep the register saves for larger tiles out of short decodes.
@@ -933,7 +1116,7 @@ noinline fn rows1x4(
     }
 }
 
-pub fn multiply(
+pub fn multiplyLocal(
     layer: Linear,
     x: [*]const Activation,
     tiles: [*]const Pack,
@@ -986,6 +1169,32 @@ pub fn multiply(
         }
         offset += n;
     }
+}
+
+pub fn multiply(
+    layer: Linear,
+    x: [*]const Activation,
+    tiles: [*]const Pack,
+    out: [*]f32,
+    tokens: usize,
+    begin: usize,
+    end: usize,
+) void {
+    if (comptime dispatch_options.x86_avx2) {
+        if (detectX86Tier() != .base) {
+            const w = layer.weight;
+            DispatchExterns.zenz_k_multiply_avx2(w.data, w.five, w.cols, w.rows, layer.bias, x, null, out, tokens, begin, end);
+            return;
+        }
+    }
+    if (comptime dispatch_options.arm_dotprod) {
+        if (detectArmDotprod()) {
+            const w = layer.weight;
+            DispatchExterns.zenz_k_multiply_dotprod(w.data, w.five, w.cols, w.rows, layer.bias, x, tiles, out, tokens, begin, end);
+            return;
+        }
+    }
+    multiplyLocal(layer, x, tiles, out, tokens, begin, end);
 }
 
 pub inline fn exp4(x: Vec4f) Vec4f {
@@ -1366,7 +1575,7 @@ noinline fn multiplyQ8Tile(
     }
 }
 
-pub fn multiplyQ8Batch(
+pub fn multiplyQ8BatchLocal(
     weights: [*]const Q8,
     inputs: [*]const Q8Row,
     blocks: usize,
@@ -1410,6 +1619,40 @@ pub fn multiplyQ8Batch(
             offset += n;
         }
     }
+}
+
+pub fn multiplyQ8Batch(
+    weights: [*]const Q8,
+    inputs: [*]const Q8Row,
+    blocks: usize,
+    out: [*]f32,
+    out_stride: usize,
+    tokens: usize,
+    begin: usize,
+    end: usize,
+) void {
+    if (comptime dispatch_options.x86_avxvnni or dispatch_options.x86_avx2) {
+        const tier = detectX86Tier();
+        if (comptime dispatch_options.x86_avxvnni) {
+            if (tier == .avxvnni) {
+                DispatchExterns.zenz_k_multiply_q8_avxvnni(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+                return;
+            }
+        }
+        if (comptime dispatch_options.x86_avx2) {
+            if (tier != .base) {
+                DispatchExterns.zenz_k_multiply_q8_avx2(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+                return;
+            }
+        }
+    }
+    if (comptime dispatch_options.arm_dotprod) {
+        if (detectArmDotprod()) {
+            DispatchExterns.zenz_k_multiply_q8_dotprod(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+            return;
+        }
+    }
+    multiplyQ8BatchLocal(weights, inputs, blocks, out, out_stride, tokens, begin, end);
 }
 
 test "SIMD GELU matches scalar Q8 scales, rounding and edge cases" {
@@ -1642,4 +1885,17 @@ test "SIMD argmax and logSumExp match scalar reference" {
     try testing.expectError(error.InvalidLogits, argmax(&bad));
     var infs = [_]f32{ 0.0, std.math.inf(f32) };
     try testing.expectError(error.InvalidLogits, argmax(&infs));
+}
+
+test "runtime SIMD feature detection caches a valid tier" {
+    const testing = std.testing;
+    if (cpu.arch == .x86_64) {
+        const first = detectX86Tier();
+        try testing.expect(first != .uninit);
+        try testing.expectEqual(first, detectX86Tier());
+    } else if (cpu.arch == .aarch64) {
+        const first = detectArmDotprod();
+        try testing.expectEqual(first, detectArmDotprod());
+        if (builtin.os.tag.isDarwin()) try testing.expect(first);
+    }
 }

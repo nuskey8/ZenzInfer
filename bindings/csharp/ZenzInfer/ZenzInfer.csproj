@@ -42,6 +42,10 @@
           Condition="Exists('$(NativeLibsDir)/win-x64/libzenzinfer.dll')"
           Pack="true"
           PackagePath="runtimes/win-x64/native/libzenzinfer.dll" />
+    <None Include="$(NativeLibsDir)/win-arm64/libzenzinfer.dll"
+          Condition="Exists('$(NativeLibsDir)/win-arm64/libzenzinfer.dll')"
+          Pack="true"
+          PackagePath="runtimes/win-arm64/native/libzenzinfer.dll" />
 
     <!-- Local single-platform fallback -->
     <None Include="$(NativeLibsDir)/libzenzinfer.dylib"
