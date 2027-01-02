@@ -25,19 +25,20 @@ pub const Core = struct {
         var loaded = try model.Model.load(allocator, io, path);
         errdefer loaded.map.destroy(io);
 
-        if (limit == 0 or limit > loaded.context) return error.InvalidContext;
+        const resolved = if (limit == 0) loaded.context else limit;
+        if (resolved > loaded.context) return error.InvalidContext;
 
-        const rows = @min(limit, runtime.max_batch);
+        const rows = @min(resolved, runtime.max_batch);
         self.* = .{
             .model = loaded,
             .backend = undefined,
-            .limit = limit,
+            .limit = resolved,
             .logits = (try allocator.alloc(f32, rows * loaded.pieces.len)).ptr,
-            .cached = try allocator.alloc(Token, limit),
+            .cached = try allocator.alloc(Token, resolved),
         };
         self.backend = switch (self.model.weights) {
-            .gpt2 => |*weights| .{ .gpt2 = try gpt2.State.init(allocator, weights, io, self.logits, rows, limit) },
-            .hc4 => |*weights| .{ .hc4 = try hc4.State.init(allocator, weights, io, self.logits, rows, limit) },
+            .gpt2 => |*weights| .{ .gpt2 = try gpt2.State.init(allocator, weights, io, self.logits, rows, resolved) },
+            .hc4 => |*weights| .{ .hc4 = try hc4.State.init(allocator, weights, io, self.logits, rows, resolved) },
         };
         const workers = try allocator.alloc(std.Thread, threads - 1);
         switch (self.backend) {
@@ -78,7 +79,7 @@ pub const Core = struct {
             if (self.isAborted()) return error.Cancelled;
             const end = @min(pos + runtime.max_batch, ids.len);
             switch (self.backend) {
-                inline else => |*backend| backend.forward(ids[0..end], pos, first, parents),
+                inline else => |*backend| try backend.forward(ids[0..end], pos, first, parents, self.abort_cb, self.abort_data),
             }
 
             if (@TypeOf(consumer) != @TypeOf(null)) {

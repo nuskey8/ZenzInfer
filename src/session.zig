@@ -90,15 +90,16 @@ pub fn Session(comptime Core: type) type {
             try self.core.init(arena, io, path, threads, context);
             errdefer self.core.deinit();
 
-            self.ids = try arena.alloc(Token, context);
-            self.scratch = try arena.alloc(Token, context * 4);
-            self.result = try arena.alloc(u8, context * 32 + 1);
+            const ctx_len = self.core.limit;
+            self.ids = try arena.alloc(Token, ctx_len);
+            self.scratch = try arena.alloc(Token, ctx_len * 4);
+            self.result = try arena.alloc(u8, ctx_len * 32 + 1);
             for (&self.recent) |*entry| {
-                entry.* = .{ .ids = try arena.alloc(Token, context) };
+                entry.* = .{ .ids = try arena.alloc(Token, ctx_len) };
             }
-            self.nodes = try arena.alloc(Node, context);
-            self.parents = try arena.alloc(usize, context);
-            self.leaves = try arena.alloc(usize, context);
+            self.nodes = try arena.alloc(Node, ctx_len);
+            self.parents = try arena.alloc(usize, ctx_len);
+            self.leaves = try arena.alloc(usize, ctx_len);
 
             return self;
         }
@@ -318,11 +319,13 @@ pub fn Session(comptime Core: type) type {
             if (max_tokens == 0) return error.InvalidGenerationLimit;
 
             const ids = self.ids;
-            const prompt_len = try self.buildPrompt(reading, ctx, @min(max_tokens - 1, ids.len / 2));
+            const prompt_len = try self.buildPrompt(reading, ctx, ids.len / 2);
             const draft_limit = prompt_len + @min(max_tokens - 1, ids.len - prompt_len, max_draft_tokens);
 
             var draft_len = prompt_len;
             var append_kana = prompt_len == 7;
+            var best_recent: ?usize = null;
+            var best_common: usize = 0;
 
             for (self.recent, 0..) |prev, index| {
                 if (prev.prompt == 0) break;
@@ -339,16 +342,24 @@ pub fn Session(comptime Core: type) type {
                     draft_len += @min(draft_limit - prompt_len, prev.output().len);
                     @memcpy(ids[prompt_len..draft_len], prev.output()[0 .. draft_len - prompt_len]);
                     append_kana = false;
+                    best_recent = null;
                     break;
                 };
-                if (index != 0) continue;
 
+                if (common > best_common) {
+                    best_common = common;
+                    best_recent = index;
+                }
+            }
+
+            if (best_recent) |index| {
+                const prev = self.recent[index];
                 // Also propose the unchanged prefix when editing inside a phrase.
-                const near = common + 6 >= @max(prompt_len, prev.prompt);
-                const guess = if (near) prev.output().len else @min(prev.output().len, common -| 3);
+                const near = best_common + 6 >= @max(prompt_len, prev.prompt);
+                const guess = if (near) prev.output().len else @min(prev.output().len, best_common -| 3);
                 draft_len += @min(draft_limit - prompt_len, guess);
                 @memcpy(ids[prompt_len..draft_len], prev.output()[0 .. draft_len - prompt_len]);
-                append_kana = common + 4 == prompt_len and prompt_len == prev.prompt + 1;
+                append_kana = best_common + 4 == prompt_len and prompt_len == prev.prompt + 1;
             }
 
             if (append_kana and draft_len < draft_limit) {
@@ -466,6 +477,26 @@ pub fn Session(comptime Core: type) type {
             }
         };
 
+        fn flushScoreChunk(
+            self: *Engine,
+            first: usize,
+            node_count: usize,
+            leaves: []const usize,
+            out: []Score,
+        ) !void {
+            const nodes = self.nodes;
+            var is_linear = true;
+            for (nodes[1..node_count], 1..) |node, idx| {
+                self.ids[first + idx] = node.token;
+                self.parents[first + idx] = first + node.parent + 1;
+                if (node.parent != idx - 1) is_linear = false;
+            }
+            const parents: ?[*]const usize = if (is_linear) null else self.parents.ptr;
+            var scoring: Scoring = .{ .nodes = nodes[0..node_count], .first = first };
+            try self.core.run(self.ids[0 .. first + node_count], first, parents, &scoring);
+            for (out, leaves) |*slot, leaf| slot.* = nodes[leaf].score;
+        }
+
         pub fn score(
             self: *Engine,
             reading: []const u8,
@@ -476,57 +507,69 @@ pub fn Session(comptime Core: type) type {
             if (out.len != candidates.len) return error.InvalidOutputLength;
             if (out.len == 0) return;
 
-            const gpa = self.arena.child_allocator;
-            const leaves = if (out.len <= self.leaves.len)
-                self.leaves[0..out.len]
-            else
-                try gpa.alloc(usize, out.len);
-            defer if (out.len > self.leaves.len) gpa.free(leaves);
+            // Validate every candidate upfront and compute max length so `buildPrompt`
+            // shares the exact same prefix truncation as `convert` whenever possible.
+            var max_cand_len: usize = 0;
+            for (candidates) |candidate| {
+                const len = try self.core.model.encode(candidate, self.scratch, .text);
+                if (len == 0) return error.EmptyCandidate;
+                max_cand_len = @max(max_cand_len, len);
+            }
+
+            const prompt_len = try self.buildPrompt(reading, ctx, @max(max_cand_len, self.ids.len / 2));
+            const first = prompt_len - 1;
+            if (prompt_len + max_cand_len > self.ids.len) return error.ContextFull;
+
+            const max_nodes = self.ids.len - first;
+            for (0..first + 1) |i| self.parents[i] = i;
 
             const nodes = self.nodes;
             nodes[0] = .{};
             var node_count: usize = 1;
+            var chunk_start: usize = 0;
 
-            // Build the candidate trie before clipping left context so every node fits.
-            for (candidates, leaves) |candidate, *leaf| {
+            for (candidates, 0..) |candidate, idx| {
                 const len = try self.core.model.encode(candidate, self.scratch, .text);
-                if (len == 0) return error.EmptyCandidate;
+                const toks = self.scratch[0..len];
 
                 var cursor: usize = 0;
-                for (self.scratch[0..len]) |id| {
+                var matched: usize = 0;
+                while (matched < toks.len) : (matched += 1) {
                     var child = nodes[cursor].child;
-                    while (child != 0 and nodes[child].token != id) {
+                    while (child != 0 and nodes[child].token != toks[matched]) {
                         child = nodes[child].sibling;
                     }
-                    if (child == 0) {
-                        if (node_count == nodes.len) return error.ContextFull;
-                        child = node_count;
-                        node_count += 1;
-                        nodes[child] = .{
-                            .token = id,
-                            .parent = @intCast(cursor),
-                            .sibling = nodes[cursor].child,
-                        };
-                        nodes[cursor].child = child;
-                    }
+                    if (child == 0) break;
                     cursor = child;
                 }
-                leaf.* = cursor;
+
+                const new_nodes = toks.len - matched;
+                const chunk_len = idx - chunk_start;
+                if (chunk_len > 0 and (node_count + new_nodes > max_nodes or chunk_len == self.leaves.len)) {
+                    try self.flushScoreChunk(first, node_count, self.leaves[0..chunk_len], out[chunk_start..idx]);
+                    nodes[0] = .{};
+                    node_count = 1;
+                    chunk_start = idx;
+                    cursor = 0;
+                    matched = 0;
+                }
+
+                for (toks[matched..]) |id| {
+                    const child = node_count;
+                    node_count += 1;
+                    nodes[child] = .{
+                        .token = id,
+                        .parent = @intCast(cursor),
+                        .sibling = nodes[cursor].child,
+                    };
+                    nodes[cursor].child = child;
+                    cursor = child;
+                }
+                self.leaves[idx - chunk_start] = cursor;
             }
 
-            const first = try self.buildPrompt(reading, ctx, node_count - 1) - 1;
-            if (first + node_count > self.ids.len) return error.ContextFull;
-
-            for (nodes[1..node_count], first + 1..) |node, i| {
-                self.ids[i] = node.token;
-                self.parents[i] = first + node.parent + 1;
-            }
-            for (0..first + 1) |i| self.parents[i] = i;
-
-            var scoring: Scoring = .{ .nodes = nodes[0..node_count], .first = first };
-            try self.core.run(self.ids[0 .. first + node_count], first, self.parents.ptr, &scoring);
-
-            for (out, leaves) |*slot, leaf| slot.* = nodes[leaf].score;
+            const final_len = candidates.len - chunk_start;
+            try self.flushScoreChunk(first, node_count, self.leaves[0..final_len], out[chunk_start..]);
         }
     };
 }
