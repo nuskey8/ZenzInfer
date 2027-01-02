@@ -67,6 +67,7 @@ inline fn scale6(w: [*]const u8, index: usize) i16 {
 
 pub fn embed(w: Matrix, id: gguf.Token, pos: [*]const f32, out: [*]f32) void {
     var block_ptr = w.data + @as(usize, id) * w.stride();
+    const Vec16f = @Vector(16, f32);
 
     for (0..w.cols / block_elements) |block| {
         const dst = out + block_elements * block;
@@ -77,28 +78,23 @@ pub fn embed(w: Matrix, id: gguf.Token, pos: [*]const f32, out: [*]f32) void {
             const d = loadHalf(block_ptr);
             const min_scale = loadHalf(block_ptr + 2);
 
-            for (0..block_elements) |i| {
-                const g = i / 32;
-                const lo = (block_ptr[48 + g / 2 * 32 + i % 32] >> @intCast(4 * (g % 2))) & 15;
-                const hi = (block_ptr[16 + i % 32] >> @intCast(g)) & 1;
-                const q: f32 = @floatFromInt(lo | (hi << 4));
-                dst[i] = base[i] + @mulAdd(
-                    f32,
-                    d * @as(f32, @floatFromInt(sc.s[g])),
-                    q,
-                    -min_scale * @as(f32, @floatFromInt(sc.m[g])),
-                );
+            inline for (0..16) |k| {
+                const g = k / 2;
+                const q: Vec16f = @floatFromInt(unpack(true, k, block_ptr));
+                const scale: Vec16f = @splat(d * @as(f32, @floatFromInt(sc.s[g])));
+                const min_v: Vec16f = @splat(-min_scale * @as(f32, @floatFromInt(sc.m[g])));
+                const b: Vec16f = loadUnaligned(Vec16f, base + k * 16);
+                dst[k * 16 ..][0..16].* = b + @mulAdd(Vec16f, scale, q, min_v);
             }
             block_ptr += q5_k_block_bytes;
         } else {
             const d = loadHalf(block_ptr + 208);
 
-            for (0..block_elements) |i| {
-                const g = i / 32;
-                const lo = (block_ptr[g / 4 * 64 + g % 2 * 32 + i % 32] >> @intCast(4 * (g / 2 % 2))) & 15;
-                const hi = (block_ptr[128 + g / 4 * 32 + i % 32] >> @intCast(2 * (g % 4))) & 3;
-                const q: f32 = @floatFromInt(@as(i16, lo | (hi << 4)) - 32);
-                dst[i] = @mulAdd(f32, d * @as(f32, @floatFromInt(scale6(block_ptr, i / 16))), q, base[i]);
+            inline for (0..16) |k| {
+                const q: Vec16f = @floatFromInt(unpack(false, k, block_ptr));
+                const scale: Vec16f = @splat(d * @as(f32, @floatFromInt(scale6(block_ptr, k))));
+                const b: Vec16f = loadUnaligned(Vec16f, base + k * 16);
+                dst[k * 16 ..][0..16].* = @mulAdd(Vec16f, scale, q, b);
             }
             block_ptr += q6_k_block_bytes;
         }
@@ -324,13 +320,18 @@ pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) 
                 }
 
                 for (0..16) |k| {
-                    inline for (0..4) |lane| {
-                        var v: Vec4i = undefined;
-                        inline for (0..4) |j| {
-                            v[j] = @as(Vec4i, @bitCast(inputs[j].q[k]))[lane];
-                        }
-                        packed_tile.q[4 * k + lane] = @bitCast(v);
-                    }
+                    const r0: Vec4i = @bitCast(inputs[0].q[k]);
+                    const r1: Vec4i = @bitCast(inputs[1].q[k]);
+                    const r2: Vec4i = @bitCast(inputs[2].q[k]);
+                    const r3: Vec4i = @bitCast(inputs[3].q[k]);
+                    const t0 = @shuffle(i32, r0, r1, @Vector(4, i32){ 0, ~@as(i32, 0), 2, ~@as(i32, 2) });
+                    const t1 = @shuffle(i32, r0, r1, @Vector(4, i32){ 1, ~@as(i32, 1), 3, ~@as(i32, 3) });
+                    const t2 = @shuffle(i32, r2, r3, @Vector(4, i32){ 0, ~@as(i32, 0), 2, ~@as(i32, 2) });
+                    const t3 = @shuffle(i32, r2, r3, @Vector(4, i32){ 1, ~@as(i32, 1), 3, ~@as(i32, 3) });
+                    packed_tile.q[4 * k + 0] = @bitCast(@shuffle(i32, t0, t2, @Vector(4, i32){ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }));
+                    packed_tile.q[4 * k + 1] = @bitCast(@shuffle(i32, t1, t3, @Vector(4, i32){ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }));
+                    packed_tile.q[4 * k + 2] = @bitCast(@shuffle(i32, t0, t2, @Vector(4, i32){ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }));
+                    packed_tile.q[4 * k + 3] = @bitCast(@shuffle(i32, t1, t3, @Vector(4, i32){ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }));
                 }
             }
         }
@@ -358,7 +359,6 @@ noinline fn prefill(
 
         for (0..stride) |b| {
             const block_ptr = w.data + (row * stride + b) * block_bytes;
-            const sc = if (five) scales5(block_ptr) else undefined;
 
             // Keep a base register. LLVM otherwise emits a SUB for almost every Q5 load.
             const base = asm (""
@@ -367,37 +367,56 @@ noinline fn prefill(
             );
 
             var acc: [tile_count]Vec4i = @splat(@splat(0));
-            var sub: [tile_count]Vec4i = @splat(@splat(0));
 
-            inline for (0..8) |g| {
-                const lo = unpack(five, 2 * g, block_ptr);
-                const hi = unpack(five, 2 * g + 1, block_ptr);
+            if (five) {
+                inline for (0..8) |g| {
+                    const lo = unpack(true, 2 * g, block_ptr);
+                    const hi = unpack(true, 2 * g + 1, block_ptr);
+                    const s_g: i32 = if (g < 4)
+                        block_ptr[4 + g] & 63
+                    else
+                        (block_ptr[8 + g] & 15) | ((block_ptr[g] >> 6) << 4);
+                    const s_v: Vec4i = @splat(s_g);
 
-                inline for (0..tile_count) |i| {
-                    const tile = &base[i];
-                    const split = tile_count <= 2;
-                    const a = dotTile(2 * g, split, tile, lo, @splat(0));
-                    if (five) {
+                    inline for (0..tile_count) |i| {
+                        const tile = &base[i];
+                        const split = tile_count <= 2;
+                        const a = dotTile(2 * g, split, tile, lo, @splat(0));
                         const total = if (split)
                             a + dotTile(2 * g + 1, true, tile, hi, @splat(0))
                         else
                             dotTile(2 * g + 1, false, tile, hi, a);
-                        acc[i] += total * @as(Vec4i, @splat(sc.s[g]));
-                        sub[i] += @as(Vec4i, tile.sums[g]) * @as(Vec4i, @splat(sc.m[g]));
-                    } else {
-                        acc[i] += a * @as(Vec4i, @splat(scale6(block_ptr, 2 * g)));
-                        acc[i] += dotTile(2 * g + 1, split, tile, hi, @splat(0)) * @as(Vec4i, @splat(scale6(block_ptr, 2 * g + 1)));
+                        acc[i] += total * s_v;
+                    }
+                }
+            } else {
+                inline for (0..16) |k| {
+                    const wk = unpack(false, k, block_ptr);
+                    const s_v: Vec4i = @splat(@as(i32, scale6(block_ptr, k)));
+                    const split = tile_count <= 2;
+                    inline for (0..tile_count) |i| {
+                        acc[i] += dotTile(k, split, &base[i], wk, @splat(0)) * s_v;
                     }
                 }
             }
 
             const d: Vec4f = @splat(loadHalf(block_ptr + (if (five) 0 else 208)));
-            inline for (0..tile_count) |i| {
-                var v = d * @as(Vec4f, @floatFromInt(acc[i]));
-                if (five) {
-                    v = @mulAdd(Vec4f, @splat(-loadHalf(block_ptr + 2)), @floatFromInt(sub[i]), v);
+            if (five) {
+                const sc = scales5(block_ptr);
+                const neg_dmin: Vec4f = @splat(-loadHalf(block_ptr + 2));
+                inline for (0..tile_count) |i| {
+                    var sub: Vec4i = @splat(0);
+                    inline for (0..8) |g| {
+                        sub += @as(Vec4i, base[i].sums[g]) * @as(Vec4i, @splat(@as(i32, sc.m[g])));
+                    }
+                    const v = @mulAdd(Vec4f, neg_dmin, @floatFromInt(sub), d * @as(Vec4f, @floatFromInt(acc[i])));
+                    sums[i] = @mulAdd(Vec4f, v, base[i].scale, sums[i]);
                 }
-                sums[i] = @mulAdd(Vec4f, v, base[i].scale, sums[i]);
+            } else {
+                inline for (0..tile_count) |i| {
+                    const v = d * @as(Vec4f, @floatFromInt(acc[i]));
+                    sums[i] = @mulAdd(Vec4f, v, base[i].scale, sums[i]);
+                }
             }
         }
 
@@ -520,7 +539,7 @@ noinline fn rows(
     }
 }
 
-// Four output rows share each input block load and vectorize scaling/FMA for 1-token decode.
+// Four output rows share each input load using byte-disjoint weight subsets so zero registers spill.
 noinline fn rows1x4(
     comptime five: bool,
     layer: Linear,
@@ -544,20 +563,95 @@ noinline fn rows1x4(
 
         for (0..stride) |b| {
             const act = &x[b];
-            const pair_lo: Vec4i = if (five) @as(Vec4i16, act.pair_sums[0..4].*) else undefined;
-            const pair_hi: Vec4i = if (five) @as(Vec4i16, act.pair_sums[4..8].*) else undefined;
-            var dot_vecs: [4]Vec4i = undefined;
-            var sub_vecs: [4]Vec4i = undefined;
+            var dot_vecs: [4]Vec4i = @splat(@splat(0));
+
+            if (five) {
+                const m_lo: Vec16u8 = @splat(15);
+                const m_hi: Vec16u8 = @splat(16);
+                // Process 2 groups (64 elements) per iteration so activation vectors stay in 4 regs.
+                for (0..4) |pair| {
+                    const g0 = 2 * pair;
+                    const g1 = 2 * pair + 1;
+                    const x00 = act.q[2 * g0];
+                    const x01 = act.q[2 * g0 + 1];
+                    const x10 = act.q[2 * g1];
+                    const x11 = act.q[2 * g1 + 1];
+                    const shift0: @Vector(16, u3) = @splat(@intCast(g0));
+                    const shift1: @Vector(16, u3) = @splat(@intCast(g1));
+
+                    inline for (0..4) |j| {
+                        const bp = w_ptrs[j];
+                        const ql0 = loadUnaligned(Vec16u8, bp + 48 + pair * 32);
+                        const ql1 = loadUnaligned(Vec16u8, bp + 48 + pair * 32 + 16);
+                        const qh0 = loadUnaligned(Vec16u8, bp + 16);
+                        const qh1 = loadUnaligned(Vec16u8, bp + 32);
+
+                        const w00: Vec16i8 = @bitCast((ql0 & m_lo) | (((qh0 >> shift0) << @splat(4)) & m_hi));
+                        const w01: Vec16i8 = @bitCast((ql1 & m_lo) | (((qh1 >> shift0) << @splat(4)) & m_hi));
+                        var d0 = sdot(@splat(0), w00, x00);
+                        d0 = sdot(d0, w01, x01);
+                        const s0: i32 = if (pair < 2)
+                            bp[4 + g0] & 63
+                        else
+                            (bp[8 + g0] & 15) | ((bp[g0] >> 6) << 4);
+                        dot_vecs[j] += d0 * @as(Vec4i, @splat(s0));
+
+                        const w10: Vec16i8 = @bitCast((ql0 >> @splat(4)) | (((qh0 >> shift1) << @splat(4)) & m_hi));
+                        const w11: Vec16i8 = @bitCast((ql1 >> @splat(4)) | (((qh1 >> shift1) << @splat(4)) & m_hi));
+                        var d1 = sdot(@splat(0), w10, x10);
+                        d1 = sdot(d1, w11, x11);
+                        const s1: i32 = if (pair < 2)
+                            bp[4 + g1] & 63
+                        else
+                            (bp[8 + g1] & 15) | ((bp[g1] >> 6) << 4);
+                        dot_vecs[j] += d1 * @as(Vec4i, @splat(s1));
+                    }
+                }
+            } else {
+                const m_lo: Vec16u8 = @splat(15);
+                const m_hi: Vec16u8 = @splat(48);
+                const bias: Vec16u8 = @splat(32);
+                // Each (half, lane) quad reads 3 disjoint 16-byte vectors (ql0, ql1, qh) per row.
+                for (0..2) |half| {
+                    for (0..2) |lane| {
+                        const base_k = half * 8 + lane;
+                        const x0 = act.q[base_k + 0];
+                        const x1 = act.q[base_k + 2];
+                        const x2 = act.q[base_k + 4];
+                        const x3 = act.q[base_k + 6];
+
+                        inline for (0..4) |j| {
+                            const bp = w_ptrs[j];
+                            const ql0 = loadUnaligned(Vec16u8, bp + half * 64 + lane * 16);
+                            const ql1 = loadUnaligned(Vec16u8, bp + half * 64 + 32 + lane * 16);
+                            const qh = loadUnaligned(Vec16u8, bp + 128 + half * 32 + lane * 16);
+
+                            const w0: Vec16i8 = @bitCast(((ql0 & m_lo) | ((qh << @splat(4)) & m_hi)) -% bias);
+                            const w1: Vec16i8 = @bitCast(((ql1 & m_lo) | ((qh << @splat(2)) & m_hi)) -% bias);
+                            const w2: Vec16i8 = @bitCast(((ql0 >> @splat(4)) | (qh & m_hi)) -% bias);
+                            const w3: Vec16i8 = @bitCast(((ql1 >> @splat(4)) | ((qh >> @splat(2)) & m_hi)) -% bias);
+
+                            dot_vecs[j] += sdot(@splat(0), w0, x0) * @as(Vec4i, @splat(@as(i32, scale6(bp, base_k + 0))));
+                            dot_vecs[j] += sdot(@splat(0), w1, x1) * @as(Vec4i, @splat(@as(i32, scale6(bp, base_k + 2))));
+                            dot_vecs[j] += sdot(@splat(0), w2, x2) * @as(Vec4i, @splat(@as(i32, scale6(bp, base_k + 4))));
+                            dot_vecs[j] += sdot(@splat(0), w3, x3) * @as(Vec4i, @splat(@as(i32, scale6(bp, base_k + 6))));
+                        }
+                    }
+                }
+            }
+
             var ds: @Vector(4, f16) = undefined;
             var dmins: @Vector(4, f16) = undefined;
+            var sub_vecs: [4]Vec4i = undefined;
+            const pair_lo: Vec4i = if (five) @as(Vec4i16, act.pair_sums[0..4].*) else undefined;
+            const pair_hi: Vec4i = if (five) @as(Vec4i16, act.pair_sums[4..8].*) else undefined;
 
             inline for (0..4) |j| {
                 const bp = w_ptrs[j];
                 w_ptrs[j] = bp + block_bytes;
-                const sc = if (five) scales5(bp) else undefined;
                 ds[j] = loadUnaligned(f16, bp + (if (five) 0 else 208));
-                dot_vecs[j] = dotBlockVec(five, bp, act, sc);
                 if (five) {
+                    const sc = scales5(bp);
                     dmins[j] = loadUnaligned(f16, bp + 2);
                     const m_lo: Vec4i = @as(Vec4i16, sc.m[0..4].*);
                     const m_hi: Vec4i = @as(Vec4i16, sc.m[4..8].*);
@@ -736,15 +830,16 @@ pub fn swigluQuantizeQ8(gate: [*]const f32, up: [*]const f32, blocks: usize, dst
     const neg20 = splat4(-20.0);
 
     for (0..blocks) |b| {
-        var y: [8]Vec4f = undefined;
+        var y: [32]f32 align(16) = undefined;
         var high: Vec4f = @splat(0);
-        inline for (0..8) |k| {
-            const off = b * 32 + k * 4;
+        var k: usize = 0;
+        while (k < 32) : (k += 4) {
+            const off = b * 32 + k;
             const g = loadUnaligned(Vec4f, gate + off);
             const u = loadUnaligned(Vec4f, up + off);
             const s = @select(f32, g < neg20, @as(Vec4f, @splat(0)), g / (one4 + exp4(-g)));
             const v = u * s;
-            y[k] = v;
+            y[k..][0..4].* = v;
             high = @max(high, @abs(v));
         }
 
@@ -754,9 +849,10 @@ pub fn swigluQuantizeQ8(gate: [*]const f32, up: [*]const f32, blocks: usize, dst
 
         inline for (0..2) |half| {
             var rounded: [4]Vec4i = undefined;
-            inline for (0..4) |k| {
-                const nearest = y[half * 4 + k] * inv + magic4;
-                rounded[k] = @as(Vec4i, @bitCast(nearest)) -% @as(Vec4i, @bitCast(magic4));
+            inline for (0..4) |j| {
+                const v: Vec4f = y[half * 16 + j * 4 ..][0..4].*;
+                const nearest = v * inv + magic4;
+                rounded[j] = @as(Vec4i, @bitCast(nearest)) -% @as(Vec4i, @bitCast(magic4));
             }
             dst.q[b][half] = @truncate(@as(I, @bitCast(rounded)));
         }
@@ -893,39 +989,50 @@ noinline fn multiplyQ8Tile(
         for (0..blocks) |b| {
             var x_q0: [T]Vec16i8 = undefined;
             var x_q1: [T]Vec16i8 = undefined;
-            var x_scale: [T]f32 = undefined;
             inline for (0..T) |t| {
                 const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
                 x_q0[t] = src.q[b][0];
                 x_q1[t] = src.q[b][1];
-                x_scale[t] = src.scale[b];
             }
 
             var w_scales: @Vector(4, f16) = undefined;
-            var dots: [T][4]Vec4i = undefined;
-            inline for (0..4) |j| {
-                const wq = loadQ8Row(j, &w_ptrs[j], &w_scales);
-                inline for (0..T) |t| {
-                    if (dotprod) {
-                        dots[t][j] = sdot(sdot(@splat(0), wq[0], x_q0[t]), wq[1], x_q1[t]);
-                    } else {
-                        const I16 = @Vector(16, i16);
-                        const p0 = @as(I16, wq[0]) * @as(I16, x_q0[t]);
-                        const p1 = @as(I16, wq[1]) * @as(I16, x_q1[t]);
-                        dots[t][j] = .{
-                            @reduce(.Add, @as(@Vector(16, i32), p0)),
-                            @reduce(.Add, @as(@Vector(16, i32), p1)),
-                            0,
-                            0,
-                        };
+            var p01: [T]Vec4i = undefined;
+            var d0: [T]Vec4i = undefined;
+            var d1: [T]Vec4i = undefined;
+
+            inline for (0..2) |pair| {
+                inline for (0..2) |lane| {
+                    const j = pair * 2 + lane;
+                    const wq = loadQ8Row(j, &w_ptrs[j], &w_scales);
+                    const dst_dots = if (lane == 0) &d0 else &d1;
+                    inline for (0..T) |t| {
+                        if (dotprod) {
+                            dst_dots[t] = sdot(sdot(@splat(0), wq[0], x_q0[t]), wq[1], x_q1[t]);
+                        } else {
+                            const I16 = @Vector(16, i16);
+                            const prod0 = @as(I16, wq[0]) * @as(I16, x_q0[t]);
+                            const prod1 = @as(I16, wq[1]) * @as(I16, x_q1[t]);
+                            dst_dots[t] = .{
+                                @reduce(.Add, @as(@Vector(16, i32), prod0)),
+                                @reduce(.Add, @as(@Vector(16, i32), prod1)),
+                                0,
+                                0,
+                            };
+                        }
+                    }
+                }
+                if (pair == 0) {
+                    inline for (0..T) |t| {
+                        p01[t] = pairwiseAdd(d0[t], d1[t]);
                     }
                 }
             }
 
             const ws: Vec4f = @floatCast(w_scales);
             inline for (0..T) |t| {
-                const dot = pairwiseAdd(pairwiseAdd(dots[t][0], dots[t][1]), pairwiseAdd(dots[t][2], dots[t][3]));
-                sums[t] = @mulAdd(Vec4f, @floatFromInt(dot), ws * splat4(x_scale[t]), sums[t]);
+                const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
+                const dot = pairwiseAdd(p01[t], pairwiseAdd(d0[t], d1[t]));
+                sums[t] = @mulAdd(Vec4f, @floatFromInt(dot), ws * splat4(src.scale[b]), sums[t]);
             }
         }
 
