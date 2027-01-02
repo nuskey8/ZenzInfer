@@ -237,7 +237,15 @@ pub const State = struct {
         });
     }
 
-    pub fn forward(self: *State, ids: []const Token, start: usize, first: usize, parents: ?[*]const usize) void {
+    pub fn forward(
+        self: *State,
+        ids: []const Token,
+        start: usize,
+        first: usize,
+        parents: ?[*]const usize,
+        abort_cb: ?*const fn (?*anyopaque) callconv(.c) bool,
+        abort_data: ?*anyopaque,
+    ) error{Cancelled}!void {
         const width = self.weights.width;
         var pos = start;
         var count = ids.len - start;
@@ -250,6 +258,9 @@ pub const State = struct {
 
         var mem = self.kv;
         for (self.weights.layers, 0..) |layer, layer_idx| {
+            if (layer_idx != 0) {
+                if (abort_cb) |cb| if (cb(abort_data)) return error.Cancelled;
+            }
             self.prepare(layer.attn_norm, hidden, count);
             self.project(layer.qkv, self.ff, count);
 

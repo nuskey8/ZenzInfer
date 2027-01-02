@@ -143,7 +143,7 @@ test "normal IME operations allocate only during construction" {
     try testing.expect(!failing.has_induced_failure);
 }
 
-test "exact context budget, shared candidate nodes and recovery from overflow" {
+test "exact context budget, chunked candidate scoring and recovery from overflow" {
     const testing = std.testing;
     const engine = Engine.create(testing.allocator, testing.io, "models/zenz.gguf", 1, 10) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
@@ -151,16 +151,23 @@ test "exact context budget, shared candidate nodes and recovery from overflow" {
     };
     defer engine.destroy();
 
-    var scores: [3]Score = undefined;
-    // Two kana and six marker tokens leave exactly two nodes.
-    try engine.score("はし", &.{ "は", "はし", "はし" }, .{ .before = "長い文脈" }, &scores);
-    try testing.expectEqual(scores[1], scores[2]);
+    var scores: [4]Score = undefined;
+    // Two kana and six marker tokens leave exactly two candidate nodes per chunk.
+    // "は", "はし" fill chunk 1; "橋", "箸" split into subsequent chunks automatically.
+    try engine.score("はし", &.{ "は", "はし", "橋", "箸" }, .{ .before = "長い文脈" }, &scores);
+    for ([_][]const u8{ "は", "はし", "橋", "箸" }, scores) |cand, actual| {
+        engine.reset();
+        var ref: [1]Score = undefined;
+        try engine.score("はし", &.{cand}, .{ .before = "長い文脈" }, &ref);
+        try testing.expectEqual(ref[0], actual);
+    }
 
-    try testing.expectError(error.ContextFull, engine.score("はし", &.{ "は", "はし", "橋" }, .{}, &scores));
+    // A single candidate exceeding the remaining 2-token budget still fails with ContextFull.
+    try testing.expectError(error.ContextFull, engine.score("はし", &.{"はしる"}, .{}, scores[0..1]));
     try testing.expectError(error.ContextFull, engine.evaluate(&@as([11]Token, @splat(5))));
     try testing.expectEqual(@as(usize, 6000), (try engine.evaluate(&@as([10]Token, @splat(5)))).len);
 
-    try engine.score("はし", &.{ "は", "はし", "はし" }, .{}, &scores);
+    try engine.score("はし", &.{ "は", "はし", "はし" }, .{}, scores[0..3]);
     try testing.expectEqual(scores[1], scores[2]);
 }
 
@@ -315,6 +322,51 @@ test "abort callback cancels mid-conversion and preserves KV consistency" {
     // Clearing the callback allows normal conversion without poisoning KV cache.
     engine.setAbortCallback(null, null);
     try testing.expectEqualStrings("今日はいい天気です", try engine.convert("きょうはいいてんきです", .{}, 96));
+
+    // Per-layer abort interrupts a single prefill evaluate() mid-forward and recovers cleanly.
+    var ids: [20]Token = @splat(436);
+    st = .{ .limit = 4 };
+    engine.reset();
+    engine.setAbortCallback(State.cb, &st);
+    try testing.expectError(error.Cancelled, engine.evaluate(&ids));
+    try testing.expectEqual(@as(usize, 4), st.calls);
+
+    engine.setAbortCallback(null, null);
+    const after_cancel = try engine.evaluate(&ids);
+    const top_after = try top(after_cancel);
+    engine.reset();
+    try testing.expectEqual(top_after, try top(try engine.evaluate(&ids)));
+}
+
+test "context == 0 uses model context length and long-before convertWithScore matches score" {
+    const testing = std.testing;
+    const gpt2_engine = Engine.create(testing.allocator, testing.io, "models/zenz.gguf", 2, 0) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer gpt2_engine.destroy();
+    try testing.expectEqual(@as(usize, 1024), gpt2_engine.contextSize());
+
+    if (Engine.create(testing.allocator, testing.io, "models/zenz-v3.5-xsmall.gguf", 2, 0)) |hc4_engine| {
+        defer hc4_engine.destroy();
+        try testing.expectEqual(@as(usize, 256), hc4_engine.contextSize());
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    // With long `before` exceeding half of context=256, convertWithScore and score share the
+    // exact same prompt truncation so log_probability is directly comparable.
+    const small = try testEngine(2);
+    defer small.destroy();
+    const long_before = @as([300]u8, @splat('a')) ++ "川に架かる";
+    const ctx: Context = .{ .before = long_before };
+    const conv = try small.convertWithScore("はし", ctx, 96);
+    try testing.expectEqualStrings("橋", conv.text);
+
+    var s: [1]Score = undefined;
+    try small.score("はし", &.{"橋"}, ctx, &s);
+    try testing.expectApproxEqAbs(s[0].log_probability, conv.log_probability, 0.01);
 }
 
 test "convertWithScore matches score on cold, warm-after-convert, and cached hits" {

@@ -30,6 +30,7 @@ typedef struct {
 
 /*
  * Use each engine serially. Strings are NUL-terminated UTF-8.
+ * Pass `context == 0` to `zenz_open` to use the model's maximum context length.
  * Functions returning `const char *` return NULL on success or a static error
  * name on failure. Never free the returned error string.
  */
