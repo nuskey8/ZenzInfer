@@ -13,11 +13,16 @@ const tile_tokens = 16;
 
 const dotprod = cpu.has(.aarch64, .dotprod);
 const avx2 = cpu.has(.x86, .avx2);
+const avx_vnni = cpu.has(.x86, .avxvnni);
 
 const Vec4f = @Vector(4, f32);
 const Vec4i = @Vector(4, i32);
+const Vec8i = @Vector(8, i32);
 const Vec16i8 = @Vector(16, i8);
 const Vec16u8 = @Vector(16, u8);
+const Vec16i16 = @Vector(16, i16);
+const Vec32i8 = @Vector(32, i8);
+const Vec32u8 = @Vector(32, u8);
 const Vec4i16 = @Vector(4, i16);
 
 pub const Activation = struct {
@@ -444,42 +449,98 @@ inline fn dotBlockVec(comptime five: bool, block_ptr: [*]const u8, x: *const Act
     return acc;
 }
 
+inline fn avx2AbsI8(w: Vec32i8) Vec32u8 {
+    return @bitCast(asm ("vpsignb %[w], %[w], %[r]"
+        : [r] "=x" (-> Vec32i8),
+        : [w] "x" (w),
+    ));
+}
+
+inline fn avx2SignI8(x: Vec32i8, w: Vec32i8) Vec32i8 {
+    return asm ("vpsignb %[w], %[x], %[r]"
+        : [r] "=x" (-> Vec32i8),
+        : [w] "x" (w),
+          [x] "x" (x),
+    );
+}
+
+inline fn avx2DotQ8(aw: Vec32u8, w: Vec32i8, x: Vec32i8) Vec8i {
+    const sx = avx2SignI8(x, w);
+    if (avx_vnni) {
+        const zero: Vec8i = @splat(0);
+        return asm ("{vex} vpdpbusd %[sx], %[aw], %[acc]"
+            : [acc] "=x" (-> Vec8i),
+            : [init] "0" (zero),
+              [sx] "x" (sx),
+              [aw] "x" (aw),
+        );
+    }
+    const pairs = asm ("vpmaddubsw %[sx], %[aw], %[r]"
+        : [r] "=x" (-> Vec16i16),
+        : [sx] "x" (sx),
+          [aw] "x" (aw),
+    );
+    const ones: Vec16i16 = @splat(1);
+    return asm ("vpmaddwd %[ones], %[p], %[r]"
+        : [r] "=x" (-> Vec8i),
+        : [ones] "x" (ones),
+          [p] "x" (pairs),
+    );
+}
+
+inline fn avx2Hadd8(a: Vec8i, b: Vec8i) Vec8i {
+    return asm ("vphaddd %[b], %[a], %[r]"
+        : [r] "=x" (-> Vec8i),
+        : [a] "x" (a),
+          [b] "x" (b),
+    );
+}
+
+inline fn avx2Reduce4x8(d0: Vec8i, d1: Vec8i, d2: Vec8i, d3: Vec8i) Vec4i {
+    const p = avx2Hadd8(avx2Hadd8(d0, d1), avx2Hadd8(d2, d3));
+    const lo = @shuffle(i32, p, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+    const hi = @shuffle(i32, p, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+    return lo + hi;
+}
+
+inline fn avx2Unpack32(comptime five: bool, comptime g: usize, block_ptr: [*]const u8) Vec32u8 {
+    const a = loadUnaligned(Vec32u8, block_ptr + (if (five) 48 + g / 2 * 32 else g / 4 * 64 + g % 2 * 32));
+    const b = loadUnaligned(Vec32u8, block_ptr + (if (five) 16 else 128 + g / 4 * 32));
+    const lo = (a >> @splat(4 * ((if (five) g else g / 2) % 2))) & @as(Vec32u8, @splat(15));
+    const hi = (b >> @splat(if (five) g else 2 * (g % 4))) & @as(Vec32u8, @splat(if (five) 1 else 3));
+    return lo | (hi << @splat(4));
+}
+
+inline fn avx2DotScaleAcc(acc: Vec8i, q: Vec32u8, values: Vec32u8, scale: Vec16i16) Vec8i {
+    const pairs = asm ("vpmaddubsw %[x], %[q], %[r]"
+        : [r] "=x" (-> Vec16i16),
+        : [x] "x" (values),
+          [q] "x" (q),
+    );
+    return acc + asm ("vpmaddwd %[s], %[p], %[r]"
+        : [r] "=x" (-> Vec8i),
+        : [s] "x" (scale),
+          [p] "x" (pairs),
+    );
+}
+
 inline fn dotBlock(comptime five: bool, block_ptr: [*]const u8, x: *const Activation, sc: Scales5) i32 {
     if (dotprod) {
         return @reduce(.Add, dotBlockVec(five, block_ptr, x, sc));
     }
 
     if (avx2) {
-        const Vec8i = @Vector(8, i32);
-        const Vec16i16 = @Vector(16, i16);
-        const Vec32u8 = @Vector(32, u8);
-
         var acc: Vec8i = @splat(0);
         var correction: i32 = 0;
 
         inline for (0..8) |g| {
-            const a = loadUnaligned(Vec32u8, block_ptr + (if (five) 48 + g / 2 * 32 else g / 4 * 64 + g % 2 * 32));
-            const b = loadUnaligned(Vec32u8, block_ptr + (if (five) 16 else 128 + g / 4 * 32));
-            const lo = (a >> @splat(4 * ((if (five) g else g / 2) % 2))) & @as(Vec32u8, @splat(15));
-            const hi = (b >> @splat(if (five) g else 2 * (g % 4))) & @as(Vec32u8, @splat(if (five) 1 else 3));
-            const q = lo | (hi << @splat(4));
+            const q = avx2Unpack32(five, g, block_ptr);
             const values = loadUnaligned(Vec32u8, &x.q[2 * g]);
-
-            const pairs = asm ("vpmaddubsw %[x], %[q], %[r]"
-                : [r] "=x" (-> Vec16i16),
-                : [x] "x" (values),
-                  [q] "x" (q),
-            );
-
             const lo_scale = if (five) sc.s[g] else scale6(block_ptr, 2 * g);
             const hi_scale = if (five) lo_scale else scale6(block_ptr, 2 * g + 1);
             const scale: Vec16i16 = @bitCast([2]@Vector(8, i16){ @splat(lo_scale), @splat(hi_scale) });
 
-            acc += asm ("vpmaddwd %[s], %[p], %[r]"
-                : [r] "=x" (-> Vec8i),
-                : [s] "x" (scale),
-                  [p] "x" (pairs),
-            );
+            acc = avx2DotScaleAcc(acc, q, values, scale);
 
             if (!five) {
                 correction += 32 * (@as(i32, lo_scale) * x.sums[2 * g] + @as(i32, hi_scale) * x.sums[2 * g + 1]);
@@ -490,11 +551,155 @@ inline fn dotBlock(comptime five: bool, block_ptr: [*]const u8, x: *const Activa
 
     var sum: i32 = 0;
     inline for (0..16) |i| {
-        const Vec16i16 = @Vector(16, i16);
         const prod = @as(Vec16i16, unpack(five, i, block_ptr)) * @as(Vec16i16, x.q[i]);
         sum += @reduce(.Add, @as(@Vector(16, i32), prod)) * (if (five) sc.s[i / 2] else scale6(block_ptr, i));
     }
     return sum;
+}
+
+// Unpacks each Q5_K/Q6_K weight block once and reuses it across `token_count` tokens on AVX2.
+noinline fn rowsAvx2(
+    comptime five: bool,
+    comptime token_count: usize,
+    layer: Linear,
+    x: [*]const Activation,
+    out: [*]f32,
+    begin: usize,
+    end: usize,
+) void {
+    const w = layer.weight;
+    const stride = w.cols / block_elements;
+    const block_bytes = if (five) q5_k_block_bytes else q6_k_block_bytes;
+
+    for (begin..end) |row| {
+        var sums: [token_count]f32 = @splat(0);
+
+        for (0..stride) |b| {
+            const block_ptr = w.data + (row * stride + b) * block_bytes;
+            const sc = if (five) scales5(block_ptr) else undefined;
+            const d = loadHalf(block_ptr + (if (five) 0 else 208));
+
+            var acc: [token_count]Vec8i = @splat(@splat(0));
+            var corr: [token_count]i32 = @splat(0);
+
+            inline for (0..8) |g| {
+                const q = avx2Unpack32(five, g, block_ptr);
+                const lo_scale = if (five) sc.s[g] else scale6(block_ptr, 2 * g);
+                const hi_scale = if (five) lo_scale else scale6(block_ptr, 2 * g + 1);
+                const scale: Vec16i16 = @bitCast([2]@Vector(8, i16){ @splat(lo_scale), @splat(hi_scale) });
+
+                inline for (0..token_count) |t| {
+                    const act = &x[t * stride + b];
+                    const values = loadUnaligned(Vec32u8, &act.q[2 * g]);
+                    acc[t] = avx2DotScaleAcc(acc[t], q, values, scale);
+                    if (!five) {
+                        corr[t] += 32 * (@as(i32, lo_scale) * act.sums[2 * g] + @as(i32, hi_scale) * act.sums[2 * g + 1]);
+                    }
+                }
+            }
+
+            const neg_dmin = if (five) -loadHalf(block_ptr + 2) else 0;
+            const m_vec: @Vector(8, i32) = if (five) @as(@Vector(8, i16), sc.m) else undefined;
+            inline for (0..token_count) |t| {
+                const act = &x[t * stride + b];
+                const total = @reduce(.Add, acc[t]) - (if (five) @as(i32, 0) else corr[t]);
+                var v = d * @as(f32, @floatFromInt(total));
+                if (five) {
+                    const p_vec: @Vector(8, i32) = @as(@Vector(8, i16), act.pair_sums);
+                    const sub = @reduce(.Add, m_vec * p_vec);
+                    v = @mulAdd(f32, neg_dmin, @floatFromInt(sub), v);
+                }
+                sums[t] = @mulAdd(f32, v, act.scale, sums[t]);
+            }
+        }
+
+        const bias = if (layer.bias) |b| b[row] else 0;
+        inline for (0..token_count) |t| {
+            out[t * w.rows + row] = bias + sums[t];
+        }
+    }
+}
+
+// Four output rows share each 256-bit activation load on AVX2 for 1-token decode.
+noinline fn rows1x4Avx2(
+    comptime five: bool,
+    layer: Linear,
+    x: [*]const Activation,
+    out: [*]f32,
+    begin: usize,
+    end: usize,
+) void {
+    const w = layer.weight;
+    const stride = w.cols / block_elements;
+    const block_bytes = if (five) q5_k_block_bytes else q6_k_block_bytes;
+    const row_bytes = stride * block_bytes;
+
+    var row = begin;
+    while (row + 4 <= end) : (row += 4) {
+        var acc_f: Vec4f = @splat(0);
+        var w_ptrs: [4][*]const u8 = undefined;
+        inline for (0..4) |j| {
+            w_ptrs[j] = w.data + (row + j) * row_bytes;
+        }
+
+        for (0..stride) |b| {
+            const act = &x[b];
+            var dot_vecs: [4]Vec8i = @splat(@splat(0));
+            var corr: Vec4i = @splat(0);
+
+            inline for (0..8) |g| {
+                const values = loadUnaligned(Vec32u8, &act.q[2 * g]);
+                inline for (0..4) |j| {
+                    const bp = w_ptrs[j];
+                    const q = avx2Unpack32(five, g, bp);
+                    const lo_scale: i16 = if (five)
+                        if (g < 4) bp[4 + g] & 63 else (bp[8 + g] & 15) | ((bp[g] >> 6) << 4)
+                    else
+                        scale6(bp, 2 * g);
+                    const hi_scale: i16 = if (five) lo_scale else scale6(bp, 2 * g + 1);
+                    const scale: Vec16i16 = @bitCast([2]@Vector(8, i16){ @splat(lo_scale), @splat(hi_scale) });
+
+                    dot_vecs[j] = avx2DotScaleAcc(dot_vecs[j], q, values, scale);
+                    if (!five) {
+                        corr[j] += 32 * (@as(i32, lo_scale) * act.sums[2 * g] + @as(i32, hi_scale) * act.sums[2 * g + 1]);
+                    }
+                }
+            }
+
+            var ds: Vec4f = undefined;
+            var dmins: Vec4f = undefined;
+            var subs: Vec4i = undefined;
+            const p_vec: @Vector(8, i32) = if (five) @as(@Vector(8, i16), act.pair_sums) else undefined;
+
+            inline for (0..4) |j| {
+                const bp = w_ptrs[j];
+                w_ptrs[j] = bp + block_bytes;
+                ds[j] = loadHalf(bp + (if (five) 0 else 208));
+                if (five) {
+                    const sc = scales5(bp);
+                    dmins[j] = -loadHalf(bp + 2);
+                    const m_vec: @Vector(8, i32) = @as(@Vector(8, i16), sc.m);
+                    subs[j] = @reduce(.Add, m_vec * p_vec);
+                }
+            }
+
+            const dots = avx2Reduce4x8(dot_vecs[0], dot_vecs[1], dot_vecs[2], dot_vecs[3]) - (if (five) @as(Vec4i, @splat(0)) else corr);
+            var v = ds * @as(Vec4f, @floatFromInt(dots));
+            if (five) {
+                v = @mulAdd(Vec4f, dmins, @floatFromInt(subs), v);
+            }
+            acc_f = @mulAdd(Vec4f, v, splat4(act.scale), acc_f);
+        }
+
+        if (layer.bias) |bias| {
+            acc_f += loadUnaligned(Vec4f, bias + row);
+        }
+        out[row..][0..4].* = acc_f;
+    }
+
+    if (row < end) {
+        rows(five, 1, layer, x, out, row, end);
+    }
 }
 
 noinline fn rows(
@@ -694,6 +899,8 @@ pub fn multiply(
     while (offset < tokens) {
         const n = if (dotprod)
             @min(tile_tokens, tokens - offset)
+        else if (avx2)
+            @min(@as(usize, 4), tokens - offset)
         else if (tokens - offset >= 4)
             @as(usize, 4)
         else
@@ -714,6 +921,13 @@ pub fn multiply(
                     }
                 } else if (dotprod) {
                     rows1x4(five, layer, act, dst, begin, end);
+                } else if (avx2) {
+                    switch (n) {
+                        1 => rows1x4Avx2(five, layer, act, dst, begin, end),
+                        2 => rowsAvx2(five, 2, layer, act, dst, begin, end),
+                        3 => rowsAvx2(five, 3, layer, act, dst, begin, end),
+                        else => rowsAvx2(five, 4, layer, act, dst, begin, end),
+                    }
                 } else if (n == 4) {
                     rows(five, 4, layer, act, dst, begin, end);
                 } else {
@@ -919,35 +1133,58 @@ noinline fn multiplyQ8Tile1x8(
         }
 
         for (0..blocks) |b| {
-            const x_q0 = input.q[b][0];
-            const x_q1 = input.q[b][1];
             const x_scale = splat4(input.scale[b]);
 
-            inline for (0..2) |grp| {
-                var w_scales: @Vector(4, f16) = undefined;
-                var dots: [4]Vec4i = undefined;
-                inline for (0..4) |j| {
-                    const wq = loadQ8Row(j, &w_ptrs[grp * 4 + j], &w_scales);
-                    if (dotprod) {
-                        dots[j] = sdot(sdot(@splat(0), wq[0], x_q0), wq[1], x_q1);
+            if (avx2) {
+                const x_q = loadUnaligned(Vec32i8, &input.q[b]);
+                inline for (0..2) |grp| {
+                    var w_scales: @Vector(4, f16) = undefined;
+                    var dots: [4]Vec8i = undefined;
+                    inline for (0..4) |j| {
+                        const wp = w_ptrs[grp * 4 + j];
+                        w_ptrs[grp * 4 + j] = wp + @sizeOf(Q8);
+                        w_scales[j] = loadUnaligned(f16, wp);
+                        const wq = loadUnaligned(Vec32i8, wp + 2);
+                        dots[j] = avx2DotQ8(avx2AbsI8(wq), wq, x_q);
+                    }
+                    const dot = avx2Reduce4x8(dots[0], dots[1], dots[2], dots[3]);
+                    const ws: Vec4f = @floatCast(w_scales);
+                    if (grp == 0) {
+                        sum0 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum0);
                     } else {
-                        const I16 = @Vector(16, i16);
-                        const p0 = @as(I16, wq[0]) * @as(I16, x_q0);
-                        const p1 = @as(I16, wq[1]) * @as(I16, x_q1);
-                        dots[j] = .{
-                            @reduce(.Add, @as(@Vector(16, i32), p0)),
-                            @reduce(.Add, @as(@Vector(16, i32), p1)),
-                            0,
-                            0,
-                        };
+                        sum1 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum1);
                     }
                 }
-                const dot = pairwiseAdd(pairwiseAdd(dots[0], dots[1]), pairwiseAdd(dots[2], dots[3]));
-                const ws: Vec4f = @floatCast(w_scales);
-                if (grp == 0) {
-                    sum0 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum0);
-                } else {
-                    sum1 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum1);
+            } else {
+                const x_q0 = input.q[b][0];
+                const x_q1 = input.q[b][1];
+
+                inline for (0..2) |grp| {
+                    var w_scales: @Vector(4, f16) = undefined;
+                    var dots: [4]Vec4i = undefined;
+                    inline for (0..4) |j| {
+                        const wq = loadQ8Row(j, &w_ptrs[grp * 4 + j], &w_scales);
+                        if (dotprod) {
+                            dots[j] = sdot(sdot(@splat(0), wq[0], x_q0), wq[1], x_q1);
+                        } else {
+                            const I16 = @Vector(16, i16);
+                            const p0 = @as(I16, wq[0]) * @as(I16, x_q0);
+                            const p1 = @as(I16, wq[1]) * @as(I16, x_q1);
+                            dots[j] = .{
+                                @reduce(.Add, @as(@Vector(16, i32), p0)),
+                                @reduce(.Add, @as(@Vector(16, i32), p1)),
+                                0,
+                                0,
+                            };
+                        }
+                    }
+                    const dot = pairwiseAdd(pairwiseAdd(dots[0], dots[1]), pairwiseAdd(dots[2], dots[3]));
+                    const ws: Vec4f = @floatCast(w_scales);
+                    if (grp == 0) {
+                        sum0 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum0);
+                    } else {
+                        sum1 = @mulAdd(Vec4f, @floatFromInt(dot), ws * x_scale, sum1);
+                    }
                 }
             }
         }
@@ -987,52 +1224,90 @@ noinline fn multiplyQ8Tile(
         ) else undefined;
 
         for (0..blocks) |b| {
-            var x_q0: [T]Vec16i8 = undefined;
-            var x_q1: [T]Vec16i8 = undefined;
-            inline for (0..T) |t| {
-                const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
-                x_q0[t] = src.q[b][0];
-                x_q1[t] = src.q[b][1];
-            }
+            if (avx2) {
+                var w_scales: @Vector(4, f16) = undefined;
+                var d0: [T]Vec8i = undefined;
+                var d2: [T]Vec8i = undefined;
 
-            var w_scales: @Vector(4, f16) = undefined;
-            var p01: [T]Vec4i = undefined;
-            var d0: [T]Vec4i = undefined;
-            var d1: [T]Vec4i = undefined;
+                // Reuse each loaded weight and |w| across all T tokens while staying within 16 YMM regs.
+                inline for (0..4) |j| {
+                    const wp = w_ptrs[j];
+                    w_ptrs[j] = wp + @sizeOf(Q8);
+                    w_scales[j] = loadUnaligned(f16, wp);
+                    const wq = loadUnaligned(Vec32i8, wp + 2);
+                    const aw = avx2AbsI8(wq);
 
-            inline for (0..2) |pair| {
-                inline for (0..2) |lane| {
-                    const j = pair * 2 + lane;
-                    const wq = loadQ8Row(j, &w_ptrs[j], &w_scales);
-                    const dst_dots = if (lane == 0) &d0 else &d1;
-                    inline for (0..T) |t| {
-                        if (dotprod) {
-                            dst_dots[t] = sdot(sdot(@splat(0), wq[0], x_q0[t]), wq[1], x_q1[t]);
-                        } else {
-                            const I16 = @Vector(16, i16);
-                            const prod0 = @as(I16, wq[0]) * @as(I16, x_q0[t]);
-                            const prod1 = @as(I16, wq[1]) * @as(I16, x_q1[t]);
-                            dst_dots[t] = .{
-                                @reduce(.Add, @as(@Vector(16, i32), prod0)),
-                                @reduce(.Add, @as(@Vector(16, i32), prod1)),
-                                0,
-                                0,
-                            };
+                    if (j == 0) {
+                        inline for (0..T) |t| {
+                            d0[t] = avx2DotQ8(aw, wq, loadUnaligned(Vec32i8, &inputs[t].q[b]));
+                        }
+                    } else if (j == 1) {
+                        inline for (0..T) |t| {
+                            d0[t] = avx2Hadd8(d0[t], avx2DotQ8(aw, wq, loadUnaligned(Vec32i8, &inputs[t].q[b])));
+                        }
+                    } else if (j == 2) {
+                        inline for (0..T) |t| {
+                            d2[t] = avx2DotQ8(aw, wq, loadUnaligned(Vec32i8, &inputs[t].q[b]));
+                        }
+                    } else {
+                        const ws: Vec4f = @floatCast(w_scales);
+                        inline for (0..T) |t| {
+                            const d3 = avx2DotQ8(aw, wq, loadUnaligned(Vec32i8, &inputs[t].q[b]));
+                            const p = avx2Hadd8(d0[t], avx2Hadd8(d2[t], d3));
+                            const lo = @shuffle(i32, p, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+                            const hi = @shuffle(i32, p, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+                            sums[t] = @mulAdd(Vec4f, @floatFromInt(lo + hi), ws * splat4(inputs[t].scale[b]), sums[t]);
                         }
                     }
                 }
-                if (pair == 0) {
-                    inline for (0..T) |t| {
-                        p01[t] = pairwiseAdd(d0[t], d1[t]);
+            } else {
+                var x_q0: [T]Vec16i8 = undefined;
+                var x_q1: [T]Vec16i8 = undefined;
+                inline for (0..T) |t| {
+                    const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
+                    x_q0[t] = src.q[b][0];
+                    x_q1[t] = src.q[b][1];
+                }
+
+                var w_scales: @Vector(4, f16) = undefined;
+                var p01: [T]Vec4i = undefined;
+                var d0: [T]Vec4i = undefined;
+                var d1: [T]Vec4i = undefined;
+
+                inline for (0..2) |pair| {
+                    inline for (0..2) |lane| {
+                        const j = pair * 2 + lane;
+                        const wq = loadQ8Row(j, &w_ptrs[j], &w_scales);
+                        const dst_dots = if (lane == 0) &d0 else &d1;
+                        inline for (0..T) |t| {
+                            if (dotprod) {
+                                dst_dots[t] = sdot(sdot(@splat(0), wq[0], x_q0[t]), wq[1], x_q1[t]);
+                            } else {
+                                const I16 = @Vector(16, i16);
+                                const prod0 = @as(I16, wq[0]) * @as(I16, x_q0[t]);
+                                const prod1 = @as(I16, wq[1]) * @as(I16, x_q1[t]);
+                                dst_dots[t] = .{
+                                    @reduce(.Add, @as(@Vector(16, i32), prod0)),
+                                    @reduce(.Add, @as(@Vector(16, i32), prod1)),
+                                    0,
+                                    0,
+                                };
+                            }
+                        }
+                    }
+                    if (pair == 0) {
+                        inline for (0..T) |t| {
+                            p01[t] = pairwiseAdd(d0[t], d1[t]);
+                        }
                     }
                 }
-            }
 
-            const ws: Vec4f = @floatCast(w_scales);
-            inline for (0..T) |t| {
-                const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
-                const dot = pairwiseAdd(p01[t], pairwiseAdd(d0[t], d1[t]));
-                sums[t] = @mulAdd(Vec4f, @floatFromInt(dot), ws * splat4(src.scale[b]), sums[t]);
+                const ws: Vec4f = @floatCast(w_scales);
+                inline for (0..T) |t| {
+                    const src = if (t < 2) &inputs[t] else &in_hi[t - 2];
+                    const dot = pairwiseAdd(p01[t], pairwiseAdd(d0[t], d1[t]));
+                    sums[t] = @mulAdd(Vec4f, @floatFromInt(dot), ws * splat4(src.scale[b]), sums[t]);
+                }
             }
         }
 
