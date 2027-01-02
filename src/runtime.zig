@@ -61,6 +61,7 @@ pub fn Pool(comptime Work: type) type {
                 var spins: u32 = 0;
 
                 while (self.epoch.load(.acquire) & (asleep - 1) == last) {
+                    if (cpu.arch.isX86()) std.atomic.spinLoopHint();
                     spins +%= 1;
                     if (spins & 1023 == 0) {
                         const now = Io.Timestamp.now(self.io, .awake).nanoseconds;
@@ -110,13 +111,19 @@ pub fn Pool(comptime Work: type) type {
             self.step = step;
 
             const total = self.threads.len + 1;
-            self.initial = if (presplit) std.mem.alignBackward(usize, count / (2 * total), 16) else 0;
+            const align_unit = @max(step, 16);
+            self.initial = if (presplit and std.math.isPowerOfTwo(align_unit))
+                std.mem.alignBackward(usize, count / (2 * total), align_unit)
+            else
+                0;
             self.next.store(self.initial * total, .monotonic);
             self.pending.store(@intCast(self.threads.len), .monotonic);
 
             self.publish();
             self.work(0);
-            while (self.pending.load(.acquire) != 0) {}
+            while (self.pending.load(.acquire) != 0) {
+                if (cpu.arch.isX86()) std.atomic.spinLoopHint();
+            }
         }
     };
 }

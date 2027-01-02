@@ -106,18 +106,35 @@ pub const Weights = struct {
     }
 };
 
-fn normalize(norm: Norm, x: [*]const f32, out: [*]f32, width: usize, eps: f32) void {
+fn normalize(norm: Norm, x: [*]f32, add: ?[*]const f32, out: [*]f32, width: usize, eps: f32) void {
     const Vec4f = @Vector(4, f32);
     var s0: Vec4f = @splat(0);
     var s1: Vec4f = @splat(0);
     var s2: Vec4f = @splat(0);
     var s3: Vec4f = @splat(0);
     var i: usize = 0;
-    while (i < width) : (i += 16) {
-        s0 += x[i..][0..4].*;
-        s1 += x[i + 4 ..][0..4].*;
-        s2 += x[i + 8 ..][0..4].*;
-        s3 += x[i + 12 ..][0..4].*;
+    if (add) |delta| {
+        while (i < width) : (i += 16) {
+            const v0 = @as(Vec4f, x[i..][0..4].*) + @as(Vec4f, delta[i..][0..4].*);
+            const v1 = @as(Vec4f, x[i + 4 ..][0..4].*) + @as(Vec4f, delta[i + 4 ..][0..4].*);
+            const v2 = @as(Vec4f, x[i + 8 ..][0..4].*) + @as(Vec4f, delta[i + 8 ..][0..4].*);
+            const v3 = @as(Vec4f, x[i + 12 ..][0..4].*) + @as(Vec4f, delta[i + 12 ..][0..4].*);
+            x[i..][0..4].* = v0;
+            x[i + 4 ..][0..4].* = v1;
+            x[i + 8 ..][0..4].* = v2;
+            x[i + 12 ..][0..4].* = v3;
+            s0 += v0;
+            s1 += v1;
+            s2 += v2;
+            s3 += v3;
+        }
+    } else {
+        while (i < width) : (i += 16) {
+            s0 += x[i..][0..4].*;
+            s1 += x[i + 4 ..][0..4].*;
+            s2 += x[i + 8 ..][0..4].*;
+            s3 += x[i + 12 ..][0..4].*;
+        }
     }
     const inv_width: f32 = @floatFromInt(width);
     const mean_val = @reduce(.Add, (s0 + s1) + (s2 + s3)) / inv_width;
@@ -150,10 +167,10 @@ fn normalize(norm: Norm, x: [*]const f32, out: [*]f32, width: usize, eps: f32) v
 }
 
 const Task = union(enum) {
-    norm: struct { state: *State, norm: Norm, hidden: [*]const f32 },
+    norm: struct { state: *State, norm: Norm, hidden: [*]f32, add: ?[*]const f32 },
     attn: struct { state: *State, mem: [*]const KV, pos: usize, skip: usize, parents: ?[*]const usize },
-    project: struct { state: *State, layer: Linear, dst: [*]f32, tokens: usize },
-    gelu: *State,
+    project: struct { state: *State, layer: Linear, act: [*]const kernels.Activation, dst: [*]f32, tokens: usize, row_offset: usize },
+    up_gelu: struct { state: *State, layer: Linear, tokens: usize },
 
     pub fn execute(self: *const Task, begin: usize, end: usize) void {
         switch (self.*) {
@@ -164,7 +181,8 @@ const Task = union(enum) {
 
                 for (begin..end) |i| {
                     const dst = state.tmp + i * width;
-                    normalize(t.norm, t.hidden + i * width, dst, width, state.weights.epsilon);
+                    const delta = if (t.add) |a| a + i * width else null;
+                    normalize(t.norm, t.hidden + i * width, delta, dst, width, state.weights.epsilon);
                     kernels.quantize(dst, state.act[i * blocks ..][0..blocks]);
                 }
             },
@@ -188,8 +206,29 @@ const Task = union(enum) {
                 }
                 kernels.quantize(state.tmp + begin * head_dim, state.act[begin / 4 .. end / 4]);
             },
-            .project => |t| kernels.multiply(t.layer, t.state.act.ptr, t.state.tiles, t.dst, t.tokens, begin, end),
-            .gelu => |state| kernels.geluQuantize(state.ff + begin, state.act[begin / block_elements .. end / block_elements]),
+            .project => |t| kernels.multiply(
+                t.layer,
+                t.act,
+                t.state.tiles,
+                t.dst,
+                t.tokens,
+                t.row_offset + begin,
+                t.row_offset + end,
+            ),
+            .up_gelu => |t| {
+                const state = t.state;
+                const ffn_width = 4 * state.weights.width;
+                const ffn_blocks = ffn_width / block_elements;
+                kernels.multiply(t.layer, state.act.ptr, state.tiles, state.ff, t.tokens, begin, end);
+                const b0 = begin / block_elements;
+                const b1 = end / block_elements;
+                for (0..t.tokens) |tok| {
+                    kernels.geluQuantize(
+                        state.ff + tok * ffn_width + begin,
+                        state.act_ff[tok * ffn_blocks + b0 .. tok * ffn_blocks + b1],
+                    );
+                }
+            },
         }
     }
 };
@@ -203,6 +242,7 @@ pub const State = struct {
     tmp: [*]f32,
     ff: [*]f32,
     act: []kernels.Activation,
+    act_ff: []kernels.Activation,
     tiles: [*]kernels.Pack,
     logits: [*]f32,
 
@@ -218,22 +258,49 @@ pub const State = struct {
             .tmp = (try allocator.alloc(f32, rows * width)).ptr,
             // QKV is dead by the time the feed-forward layer writes this buffer.
             .ff = (try allocator.alloc(f32, rows * 4 * width)).ptr,
-            .act = try allocator.alloc(kernels.Activation, rows * 4 * width / block_elements),
+            .act = try allocator.alloc(kernels.Activation, rows * width / block_elements),
+            .act_ff = try allocator.alloc(kernels.Activation, rows * 4 * width / block_elements),
             .tiles = (try allocator.alloc(kernels.Pack, (rows + 3) / 4 * 4 * width / block_elements)).ptr,
         };
     }
 
-    fn prepare(self: *State, norm: Norm, hidden: [*]f32, tokens: usize) void {
+    fn prepare(self: *State, norm: Norm, hidden: [*]f32, add: ?[*]const f32, tokens: usize) void {
         self.pool.run(tokens, 1, .{
-            .norm = .{ .state = self, .norm = norm, .hidden = hidden },
+            .norm = .{ .state = self, .norm = norm, .hidden = hidden, .add = add },
+        });
+    }
+
+    fn projectRange(
+        self: *State,
+        layer: Linear,
+        act: [*]const kernels.Activation,
+        dst: [*]f32,
+        tokens: usize,
+        row_begin: usize,
+        row_end: usize,
+    ) void {
+        kernels.pack(act, self.tiles, tokens, layer.weight.cols / block_elements);
+        const step: usize = if (tokens > 4) 16 else 32;
+        self.pool.runSplit(row_end - row_begin, step, .{
+            .project = .{
+                .state = self,
+                .layer = layer,
+                .act = act,
+                .dst = dst,
+                .tokens = tokens,
+                .row_offset = row_begin,
+            },
         });
     }
 
     fn project(self: *State, layer: Linear, dst: [*]f32, tokens: usize) void {
+        self.projectRange(layer, self.act.ptr, dst, tokens, 0, layer.weight.rows);
+    }
+
+    fn projectUpGelu(self: *State, layer: Linear, tokens: usize) void {
         kernels.pack(self.act.ptr, self.tiles, tokens, layer.weight.cols / block_elements);
-        const step: usize = if (tokens > 4) 16 else 32;
-        self.pool.runSplit(layer.weight.rows, step, .{
-            .project = .{ .state = self, .layer = layer, .dst = dst, .tokens = tokens },
+        self.pool.runSplit(layer.weight.rows, block_elements, .{
+            .up_gelu = .{ .state = self, .layer = layer, .tokens = tokens },
         });
     }
 
@@ -247,6 +314,7 @@ pub const State = struct {
         abort_data: ?*anyopaque,
     ) error{Cancelled}!void {
         const width = self.weights.width;
+        const blocks = width / block_elements;
         var pos = start;
         var count = ids.len - start;
         var hidden = self.state;
@@ -257,12 +325,33 @@ pub const State = struct {
         }
 
         var mem = self.kv;
+        var pending_add = false;
         for (self.weights.layers, 0..) |layer, layer_idx| {
             if (layer_idx != 0) {
                 if (abort_cb) |cb| if (cb(abort_data)) return error.Cancelled;
             }
-            self.prepare(layer.attn_norm, hidden, count);
-            self.project(layer.qkv, self.ff, count);
+            const is_last = layer_idx + 1 == self.weights.layers.len;
+            const skip = if (is_last) first -| pos else 0;
+
+            self.prepare(layer.attn_norm, hidden, if (pending_add) self.tmp else null, count);
+            pending_add = false;
+
+            if (skip == 0) {
+                self.project(layer.qkv, self.ff, count);
+            } else {
+                // Positions < first in the final layer only need K and V (rows width..3*width).
+                self.projectRange(layer.qkv, self.act.ptr, self.ff, count, width, 3 * width);
+                if (skip < count) {
+                    self.projectRange(
+                        layer.qkv,
+                        self.act.ptr + skip * blocks,
+                        self.ff + skip * 3 * width,
+                        count - skip,
+                        0,
+                        width,
+                    );
+                }
+            }
 
             for (0..count) |t| {
                 const kv = mem + 2 * (pos + t) * width;
@@ -274,45 +363,32 @@ pub const State = struct {
                 }
             }
 
-            // At the final layer only positions with requested logits need attention.
-            const skip = if (layer_idx + 1 == self.weights.layers.len) first -| pos else 0;
             if (skip >= count) return;
 
             hidden += skip * width;
             pos += skip;
             count -= skip;
 
-            self.pool.run(count * (width / head_dim), 4, .{
+            const attn_task: Task = .{
                 .attn = .{ .state = self, .mem = mem, .pos = pos, .skip = skip, .parents = parents },
-            });
+            };
+            const head_count = width / head_dim;
+            if (count == 1 and pos < 64) {
+                attn_task.execute(0, head_count);
+            } else {
+                self.pool.run(count * head_count, 4, attn_task);
+            }
             mem += 2 * self.limit * width;
 
             self.project(layer.proj, self.tmp, count);
-            {
-                var i: usize = 0;
-                while (i < count * width) : (i += 8) {
-                    const a: @Vector(8, f32) = hidden[i..][0..8].*;
-                    const b: @Vector(8, f32) = self.tmp[i..][0..8].*;
-                    hidden[i..][0..8].* = a + b;
-                }
-            }
+            self.prepare(layer.ffn_norm, hidden, self.tmp, count);
 
-            self.prepare(layer.ffn_norm, hidden, count);
-            self.project(layer.up, self.ff, count);
-            self.pool.run(count * 4 * width, 512, .{ .gelu = self });
-
-            self.project(layer.down, self.tmp, count);
-            {
-                var i: usize = 0;
-                while (i < count * width) : (i += 8) {
-                    const a: @Vector(8, f32) = hidden[i..][0..8].*;
-                    const b: @Vector(8, f32) = self.tmp[i..][0..8].*;
-                    hidden[i..][0..8].* = a + b;
-                }
-            }
+            self.projectUpGelu(layer.up, count);
+            self.projectRange(layer.down, self.act_ff.ptr, self.tmp, count, 0, layer.down.weight.rows);
+            pending_add = true;
         }
 
-        self.prepare(self.weights.final_norm, hidden, count);
+        self.prepare(self.weights.final_norm, hidden, if (pending_add) self.tmp else null, count);
         self.project(.{ .weight = self.weights.output }, self.logits, count);
     }
 };
