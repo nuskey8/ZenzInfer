@@ -14,6 +14,7 @@ const q6_k_block_bytes = gguf.q6_k_block_bytes;
 const tile_tokens = 16;
 
 const dotprod = cpu.has(.aarch64, .dotprod);
+const i8mm = cpu.has(.aarch64, .i8mm);
 const avx2 = cpu.has(.x86, .avx2);
 const avx_vnni = cpu.has(.x86, .avxvnni);
 
@@ -43,6 +44,10 @@ pub const Pack = if (cpu.arch == .aarch64) struct {
 comptime {
     std.debug.assert(@offsetOf(Activation, "q") == 0);
     std.debug.assert(@sizeOf(Activation) == 320);
+    if (cpu.arch == .aarch64) {
+        std.debug.assert(@offsetOf(Pack, "q") == 0);
+        std.debug.assert(@sizeOf(Pack) == 1104);
+    }
     std.debug.assert(@offsetOf(Q8Row, "q") == 0);
     std.debug.assert(@sizeOf(Q8Row) == 576);
 }
@@ -104,41 +109,51 @@ fn detectX86Tier() X86Tier {
     return tier;
 }
 
-const ArmTier = enum(u8) { uninit = 0, base = 1, dotprod = 2 };
+const ArmTier = enum(u8) { uninit = 0, base = 1, dotprod = 2, i8mm = 3 };
 var cached_arm_tier: std.atomic.Value(u8) = .init(0);
 
-fn detectArmDotprod() bool {
-    if (comptime cpu.arch != .aarch64) return false;
-    if (dotprod) return true;
+fn detectArmTier() ArmTier {
+    if (comptime cpu.arch != .aarch64) return .base;
+    if (i8mm) return .i8mm;
     const val = cached_arm_tier.load(.monotonic);
-    if (val != 0) return val == @backingInt(ArmTier.dotprod);
+    if (val != 0) return @fromBackingInt(@intCast(val));
 
-    var has_dp = false;
+    var has_dp = dotprod;
+    var has_i8mm = false;
     switch (builtin.os.tag) {
         .linux => {
             const getauxval = struct {
                 extern "c" fn getauxval(kind: c_ulong) c_ulong;
             }.getauxval;
             const at_hwcap: c_ulong = 16; // AT_HWCAP
-            has_dp = (getauxval(at_hwcap) & (1 << 20)) != 0; // HWCAP_ASIMDDP
+            const at_hwcap2: c_ulong = 26; // AT_HWCAP2
+            if (!has_dp) has_dp = (getauxval(at_hwcap) & (1 << 20)) != 0; // HWCAP_ASIMDDP
+            has_i8mm = (getauxval(at_hwcap2) & (1 << 13)) != 0; // HWCAP2_I8MM
         },
         .windows => {
             const IsProcessorFeaturePresent = struct {
                 extern "kernel32" fn IsProcessorFeaturePresent(feature: u32) callconv(.winapi) i32;
             }.IsProcessorFeaturePresent;
-            has_dp = IsProcessorFeaturePresent(43) != 0; // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+            if (!has_dp) has_dp = IsProcessorFeaturePresent(43) != 0; // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+            has_i8mm = IsProcessorFeaturePresent(66) != 0; // PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
         },
         .macos, .ios => {
             var flag: c_int = 0;
             var len: usize = @sizeOf(c_int);
-            if (std.c.sysctlbyname("hw.optional.arm.FEAT_DotProd", &flag, &len, null, 0) == 0) {
+            if (!has_dp and std.c.sysctlbyname("hw.optional.arm.FEAT_DotProd", &flag, &len, null, 0) == 0) {
                 has_dp = flag != 0;
+            }
+            flag = 0;
+            len = @sizeOf(c_int);
+            if (std.c.sysctlbyname("hw.optional.arm.FEAT_I8MM", &flag, &len, null, 0) == 0) {
+                has_i8mm = flag != 0;
             }
         },
         else => {},
     }
-    cached_arm_tier.store(@backingInt(if (has_dp) ArmTier.dotprod else ArmTier.base), .monotonic);
-    return has_dp;
+    const tier: ArmTier = if (has_dp and has_i8mm) .i8mm else if (has_dp) .dotprod else .base;
+    cached_arm_tier.store(@backingInt(tier), .monotonic);
+    return tier;
 }
 
 const DispatchExterns = struct {
@@ -200,6 +215,17 @@ const DispatchExterns = struct {
     ) callconv(.c) void;
 
     extern fn zenz_k_multiply_q8_dotprod(
+        weights: [*]const Q8,
+        inputs: *const anyopaque,
+        blocks: usize,
+        out: [*]f32,
+        out_stride: usize,
+        tokens: usize,
+        begin: usize,
+        end: usize,
+    ) callconv(.c) void;
+
+    extern fn zenz_k_multiply_q8_i8mm(
         weights: [*]const Q8,
         inputs: *const anyopaque,
         blocks: usize,
@@ -410,6 +436,27 @@ inline fn sdot(acc: Vec4i, a: Vec16i8, b: Vec16i8) Vec4i {
     );
 }
 
+inline fn smmla(acc: Vec4i, a: Vec16i8, b: Vec16i8) Vec4i {
+    return asm ("smmla %[r].4s, %[a].16b, %[b].16b"
+        : [r] "=w" (-> Vec4i),
+        : [sum] "0" (acc),
+          [a] "w" (a),
+          [b] "w" (b),
+    );
+}
+
+inline fn zipLo8(a: Vec16i8, b: Vec16i8) Vec16i8 {
+    const a2: @Vector(2, u64) = @bitCast(a);
+    const b2: @Vector(2, u64) = @bitCast(b);
+    return @bitCast(@shuffle(u64, a2, b2, @Vector(2, i32){ 0, ~@as(i32, 0) }));
+}
+
+inline fn zipHi8(a: Vec16i8, b: Vec16i8) Vec16i8 {
+    const a2: @Vector(2, u64) = @bitCast(a);
+    const b2: @Vector(2, u64) = @bitCast(b);
+    return @bitCast(@shuffle(u64, a2, b2, @Vector(2, i32){ 1, ~@as(i32, 1) }));
+}
+
 inline fn pairwiseAdd(a: Vec4i, b: Vec4i) Vec4i {
     if (cpu.arch == .aarch64) {
         return asm ("addp %[r].4s, %[a].4s, %[b].4s"
@@ -518,8 +565,8 @@ pub fn packLocal(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: us
 
 pub fn pack(x: [*]const Activation, dst: [*]Pack, tokens: usize, stride: usize) void {
     if (comptime dispatch_options.arm_dotprod) {
-        if (detectArmDotprod()) {
-            DispatchExterns.zenz_k_pack_dotprod(x, dst, tokens, stride);
+        if (detectArmTier() != .base) {
+            if (tokens > 1) DispatchExterns.zenz_k_pack_dotprod(x, dst, tokens, stride);
             return;
         }
     }
@@ -1188,7 +1235,7 @@ pub fn multiply(
         }
     }
     if (comptime dispatch_options.arm_dotprod) {
-        if (detectArmDotprod()) {
+        if (detectArmTier() != .base) {
             const w = layer.weight;
             DispatchExterns.zenz_k_multiply_dotprod(w.data, w.five, w.cols, w.rows, layer.bias, x, tiles, out, tokens, begin, end);
             return;
@@ -1455,6 +1502,96 @@ noinline fn multiplyQ8Tile1x8(
     }
 }
 
+const Q8PackedPair = struct {
+    q: [max_q8_blocks][4]Vec16i8,
+    scale0: [max_q8_blocks]f32,
+    scale1: [max_q8_blocks]f32,
+};
+
+fn packQ8Pair(in0: *const Q8Row, in1: *const Q8Row, blocks: usize, dst: *Q8PackedPair) void {
+    for (0..blocks) |b| {
+        dst.scale0[b] = in0.scale[b];
+        dst.scale1[b] = in1.scale[b];
+        dst.q[b][0] = zipLo8(in0.q[b][0], in1.q[b][0]);
+        dst.q[b][1] = zipHi8(in0.q[b][0], in1.q[b][0]);
+        dst.q[b][2] = zipLo8(in0.q[b][1], in1.q[b][1]);
+        dst.q[b][3] = zipHi8(in0.q[b][1], in1.q[b][1]);
+    }
+}
+
+// Four output rows share each weight load across `T` pre-packed tokens using ARMv8.6 SMMLA.
+noinline fn multiplyQ8TileI8mm(
+    comptime T: usize,
+    comptime fixed_blocks: ?usize,
+    weights: [*]const Q8,
+    x_pairs: [*]const Q8PackedPair,
+    runtime_blocks: usize,
+    out: [*]f32,
+    out_stride: usize,
+    begin: usize,
+    end: usize,
+) void {
+    const blocks = fixed_blocks orelse runtime_blocks;
+    const pairs = (T + 1) / 2;
+
+    var row = begin;
+    while (row < end) : (row += 4) {
+        var sums: [T]Vec4f = @splat(@splat(0));
+        var w_ptrs: [4][*]const u8 = undefined;
+        inline for (0..4) |j| {
+            w_ptrs[j] = @ptrCast(weights + (row + j) * blocks);
+        }
+
+        for (0..blocks) |b| {
+            var w_scales: @Vector(4, f16) = undefined;
+            const w0 = loadQ8Row(0, &w_ptrs[0], &w_scales);
+            const w1 = loadQ8Row(1, &w_ptrs[1], &w_scales);
+            const w01_0 = zipLo8(w0[0], w1[0]);
+            const w01_1 = zipHi8(w0[0], w1[0]);
+            const w01_2 = zipLo8(w0[1], w1[1]);
+            const w01_3 = zipHi8(w0[1], w1[1]);
+
+            var a01: [pairs]Vec4i = undefined;
+            inline for (0..pairs) |p| {
+                const xp = &x_pairs[p].q[b];
+                var acc = smmla(@splat(0), w01_0, xp[0]);
+                acc = smmla(acc, w01_1, xp[1]);
+                acc = smmla(acc, w01_2, xp[2]);
+                acc = smmla(acc, w01_3, xp[3]);
+                a01[p] = acc;
+            }
+
+            const w2 = loadQ8Row(2, &w_ptrs[2], &w_scales);
+            const w3 = loadQ8Row(3, &w_ptrs[3], &w_scales);
+            const w23_0 = zipLo8(w2[0], w3[0]);
+            const w23_1 = zipHi8(w2[0], w3[0]);
+            const w23_2 = zipLo8(w2[1], w3[1]);
+            const w23_3 = zipHi8(w2[1], w3[1]);
+
+            const ws: Vec4f = @floatCast(w_scales);
+            inline for (0..pairs) |p| {
+                const xp = &x_pairs[p].q[b];
+                var a23 = smmla(@splat(0), w23_0, xp[0]);
+                a23 = smmla(a23, w23_1, xp[1]);
+                a23 = smmla(a23, w23_2, xp[2]);
+                a23 = smmla(a23, w23_3, xp[3]);
+
+                const t0 = 2 * p;
+                const dot0 = @shuffle(i32, a01[p], a23, @Vector(4, i32){ 0, 2, ~@as(i32, 0), ~@as(i32, 2) });
+                sums[t0] = @mulAdd(Vec4f, @floatFromInt(dot0), ws * splat4(x_pairs[p].scale0[b]), sums[t0]);
+                if (t0 + 1 < T) {
+                    const dot1 = @shuffle(i32, a01[p], a23, @Vector(4, i32){ 1, 3, ~@as(i32, 1), ~@as(i32, 3) });
+                    sums[t0 + 1] = @mulAdd(Vec4f, @floatFromInt(dot1), ws * splat4(x_pairs[p].scale1[b]), sums[t0 + 1]);
+                }
+            }
+        }
+
+        inline for (0..T) |t| {
+            out[t * out_stride + row ..][0..4].* = sums[t];
+        }
+    }
+}
+
 // Four output rows share each weight load across `T` tokens in registers.
 noinline fn multiplyQ8Tile(
     comptime T: usize,
@@ -1588,6 +1725,66 @@ pub fn multiplyQ8BatchLocal(
     std.debug.assert(begin % 4 == 0 and end % 4 == 0);
     // Strip-mine rows into L1-resident strips so weights are streamed once across all tokens.
     const row_strip: usize = 32;
+
+    if (i8mm and tokens > 1) {
+        // Pre-pack up to 16 tokens (8 SMMLA pairs) once per macro-chunk so packing is not repeated per strip.
+        const max_chunk: usize = 16;
+        var packed_pairs: [max_chunk / 2]Q8PackedPair = undefined;
+        var chunk_off: usize = 0;
+        while (chunk_off < tokens) : (chunk_off += max_chunk) {
+            const chunk_n = @min(max_chunk, tokens - chunk_off);
+            if (chunk_n > 1) {
+                const pair_count = (chunk_n + 1) / 2;
+                for (0..pair_count) |p| {
+                    const t0 = chunk_off + 2 * p;
+                    const t1 = @min(t0 + 1, tokens - 1);
+                    packQ8Pair(&inputs[t0], &inputs[t1], blocks, &packed_pairs[p]);
+                }
+            }
+
+            var strip = begin;
+            while (strip < end) : (strip += row_strip) {
+                const strip_end = @min(strip + row_strip, end);
+                var local_off: usize = 0;
+                while (local_off < chunk_n) {
+                    const rem = chunk_n - local_off;
+                    const n: usize = if (rem >= 8) 8 else if (rem >= 6) 6 else @min(@as(usize, 4), rem);
+                    const in_ptr = inputs + chunk_off + local_off;
+                    const pair_ptr: [*]const Q8PackedPair = packed_pairs[local_off / 2 ..].ptr;
+                    const out_ptr = out + (chunk_off + local_off) * out_stride;
+                    switch (blocks) {
+                        8 => switch (n) {
+                            1 => multiplyQ8Tile1x8(8, weights, &in_ptr[0], 8, out_ptr, strip, strip_end),
+                            2 => multiplyQ8TileI8mm(2, 8, weights, pair_ptr, 8, out_ptr, out_stride, strip, strip_end),
+                            3 => multiplyQ8TileI8mm(3, 8, weights, pair_ptr, 8, out_ptr, out_stride, strip, strip_end),
+                            4 => multiplyQ8TileI8mm(4, 8, weights, pair_ptr, 8, out_ptr, out_stride, strip, strip_end),
+                            6 => multiplyQ8TileI8mm(6, 8, weights, pair_ptr, 8, out_ptr, out_stride, strip, strip_end),
+                            else => multiplyQ8TileI8mm(8, 8, weights, pair_ptr, 8, out_ptr, out_stride, strip, strip_end),
+                        },
+                        16 => switch (n) {
+                            1 => multiplyQ8Tile1x8(16, weights, &in_ptr[0], 16, out_ptr, strip, strip_end),
+                            2 => multiplyQ8TileI8mm(2, 16, weights, pair_ptr, 16, out_ptr, out_stride, strip, strip_end),
+                            3 => multiplyQ8TileI8mm(3, 16, weights, pair_ptr, 16, out_ptr, out_stride, strip, strip_end),
+                            4 => multiplyQ8TileI8mm(4, 16, weights, pair_ptr, 16, out_ptr, out_stride, strip, strip_end),
+                            6 => multiplyQ8TileI8mm(6, 16, weights, pair_ptr, 16, out_ptr, out_stride, strip, strip_end),
+                            else => multiplyQ8TileI8mm(8, 16, weights, pair_ptr, 16, out_ptr, out_stride, strip, strip_end),
+                        },
+                        else => switch (n) {
+                            1 => multiplyQ8Tile1x8(null, weights, &in_ptr[0], blocks, out_ptr, strip, strip_end),
+                            2 => multiplyQ8TileI8mm(2, null, weights, pair_ptr, blocks, out_ptr, out_stride, strip, strip_end),
+                            3 => multiplyQ8TileI8mm(3, null, weights, pair_ptr, blocks, out_ptr, out_stride, strip, strip_end),
+                            4 => multiplyQ8TileI8mm(4, null, weights, pair_ptr, blocks, out_ptr, out_stride, strip, strip_end),
+                            6 => multiplyQ8TileI8mm(6, null, weights, pair_ptr, blocks, out_ptr, out_stride, strip, strip_end),
+                            else => multiplyQ8TileI8mm(8, null, weights, pair_ptr, blocks, out_ptr, out_stride, strip, strip_end),
+                        },
+                    }
+                    local_off += n;
+                }
+            }
+        }
+        return;
+    }
+
     var strip = begin;
     while (strip < end) : (strip += row_strip) {
         const strip_end = @min(strip + row_strip, end);
@@ -1646,10 +1843,24 @@ pub fn multiplyQ8Batch(
             }
         }
     }
-    if (comptime dispatch_options.arm_dotprod) {
-        if (detectArmDotprod()) {
-            DispatchExterns.zenz_k_multiply_q8_dotprod(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+    if (comptime dispatch_options.arm_i8mm and !dispatch_options.arm_dotprod) {
+        if (tokens > 1 and detectArmTier() == .i8mm) {
+            DispatchExterns.zenz_k_multiply_q8_i8mm(weights, inputs, blocks, out, out_stride, tokens, begin, end);
             return;
+        }
+    } else if (comptime dispatch_options.arm_i8mm or dispatch_options.arm_dotprod) {
+        const tier = detectArmTier();
+        if (comptime dispatch_options.arm_i8mm) {
+            if (tokens > 1 and tier == .i8mm) {
+                DispatchExterns.zenz_k_multiply_q8_i8mm(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+                return;
+            }
+        }
+        if (comptime dispatch_options.arm_dotprod) {
+            if (tier != .base) {
+                DispatchExterns.zenz_k_multiply_q8_dotprod(weights, inputs, blocks, out, out_stride, tokens, begin, end);
+                return;
+            }
         }
     }
     multiplyQ8BatchLocal(weights, inputs, blocks, out, out_stride, tokens, begin, end);
@@ -1788,7 +1999,7 @@ test "Q8_0 batched projection agrees with scalar products across all tile sizes"
     const blocks = 8;
     const cols = blocks * 32;
     const row_count = 12;
-    const max_tokens = 7;
+    const max_tokens = 17;
 
     var weights: [row_count * blocks]Q8 = undefined;
     for (&weights, 0..) |*w, i| {
@@ -1894,8 +2105,9 @@ test "runtime SIMD feature detection caches a valid tier" {
         try testing.expect(first != .uninit);
         try testing.expectEqual(first, detectX86Tier());
     } else if (cpu.arch == .aarch64) {
-        const first = detectArmDotprod();
-        try testing.expectEqual(first, detectArmDotprod());
-        if (builtin.os.tag.isDarwin()) try testing.expect(first);
+        const first = detectArmTier();
+        try testing.expect(first != .uninit);
+        try testing.expectEqual(first, detectArmTier());
+        if (builtin.os.tag.isDarwin()) try testing.expect(first != .base);
     }
 }

@@ -83,16 +83,19 @@ pub fn build(b: *std.Build) void {
     const want_x86_avx2 = kernel_target.result.cpu.arch == .x86_64 and !kernel_target.result.cpu.has(.x86, .avx2);
     const want_x86_avxvnni = kernel_target.result.cpu.arch == .x86_64 and !kernel_target.result.cpu.has(.x86, .avxvnni);
     const want_arm_dotprod = kernel_target.result.cpu.arch == .aarch64 and !kernel_target.result.cpu.has(.aarch64, .dotprod);
+    const want_arm_i8mm = kernel_target.result.cpu.arch == .aarch64 and !kernel_target.result.cpu.has(.aarch64, .i8mm);
 
     const dispatch_opts = b.addOptions();
     dispatch_opts.addOption(bool, "x86_avx2", want_x86_avx2);
     dispatch_opts.addOption(bool, "x86_avxvnni", want_x86_avxvnni);
     dispatch_opts.addOption(bool, "arm_dotprod", want_arm_dotprod);
+    dispatch_opts.addOption(bool, "arm_i8mm", want_arm_i8mm);
 
     const no_dispatch = b.addOptions();
     no_dispatch.addOption(bool, "x86_avx2", false);
     no_dispatch.addOption(bool, "x86_avxvnni", false);
     no_dispatch.addOption(bool, "arm_dotprod", false);
+    no_dispatch.addOption(bool, "arm_i8mm", false);
 
     const engine = b.addModule("zenzinfer", .{
         .root_source_file = b.path("src/root.zig"),
@@ -137,6 +140,17 @@ pub fn build(b: *std.Build) void {
             .multiply_symbol = "zenz_k_multiply_dotprod",
             .export_multiply_q8 = true,
             .multiply_q8_symbol = "zenz_k_multiply_q8_dotprod",
+        }));
+    }
+    if (want_arm_i8mm) {
+        var q = kernel_target.query;
+        q.cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic };
+        q.cpu_features_add = std.Target.aarch64.featureSet(&.{ .dotprod, .i8mm });
+        engine.addObject(addIsaObject(b, optimize, no_dispatch, .{
+            .name = "zenzinfer_i8mm",
+            .target = b.resolveTargetQuery(q),
+            .export_multiply_q8 = true,
+            .multiply_q8_symbol = "zenz_k_multiply_q8_i8mm",
         }));
     }
 
