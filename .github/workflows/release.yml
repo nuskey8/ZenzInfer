@@ -41,6 +41,11 @@ jobs:
             target: x86_64-windows-gnu
             shared: libzenzinfer.dll
             static: zenzinfer.lib
+          - os: windows-latest
+            rid: win-arm64
+            target: aarch64-windows-gnu
+            shared: libzenzinfer.dll
+            static: zenzinfer.lib
     steps:
       - uses: actions/checkout@v4
 
@@ -64,8 +69,8 @@ jobs:
           cp include/zenzinfer.h "dist/${{ matrix.rid }}/"
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            mkdir -p dist/win-x64/bin
-            cp zig-out/bin/libzenzinfer.lib dist/win-x64/bin/
+            mkdir -p "dist/${{ matrix.rid }}/bin"
+            cp zig-out/bin/libzenzinfer.lib "dist/${{ matrix.rid }}/bin/"
             7z a "dist/zenzinfer-${{ matrix.rid }}.zip" "./dist/${{ matrix.rid }}/*"
           else
             tar -czf "dist/zenzinfer-${{ matrix.rid }}.tar.gz" -C "dist/${{ matrix.rid }}" .
@@ -133,7 +138,7 @@ jobs:
 
       - name: Arrange native libraries by RID
         run: |
-          for rid in osx-arm64 linux-x64 linux-arm64 win-x64; do
+          for rid in osx-arm64 linux-x64 linux-arm64 win-x64 win-arm64; do
             mkdir -p "staged-native/$rid"
             find "native-libs/native-$rid" -maxdepth 2 \( -name '*.dylib' -o -name '*.so' -o -name '*.dll' \) \
               -exec cp {} "staged-native/$rid/" \;
