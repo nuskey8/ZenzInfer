@@ -58,9 +58,22 @@ const LayerReader = struct {
         return self.tensors.read(T, key, cols, rows, planes);
     }
 
-    fn router(self: LayerReader, comptime name: []const u8) !Router {
+    fn router(self: LayerReader, allocator: Allocator, comptime name: []const u8) !Router {
+        const raw = try self.get(f32, "hc_" ++ name ++ "_router.weight", width * stream_count, 2 * stream_count, 1);
+        const packed_w = try allocator.alloc(f32, width * stream_count * 2 * stream_count);
+        // Repack [8][1024] -> [1024/4][8][4] so Row.mix streams sequentially without 4KB aliasing.
+        var off: usize = 0;
+        while (off < width * stream_count) : (off += 4) {
+            const group_base = (off / 4) * (2 * stream_count * 4);
+            for (0..2 * stream_count) |g| {
+                @memcpy(
+                    packed_w[group_base + g * 4 ..][0..4],
+                    raw[g * width * stream_count + off ..][0..4],
+                );
+            }
+        }
         return .{
-            .weight = try self.get(f32, "hc_" ++ name ++ "_router.weight", width * stream_count, 2 * stream_count, 1),
+            .weight = packed_w.ptr,
             .bias = try self.get(f32, "hc_" ++ name ++ "_router.bias", 2 * stream_count, 1, 1),
             .norm = try self.get(f32, name ++ "_norm.weight", width, 1, 1),
         };
@@ -182,8 +195,8 @@ pub const Weights = struct {
             const reader: LayerReader = .{ .tensors = tensors, .index = i };
             const moe = isMoeLayer(i);
             layer.* = .{
-                .attn = try reader.router("attn"),
-                .ffn = try reader.router("ffn"),
+                .attn = try reader.router(allocator, "attn"),
+                .ffn = try reader.router(allocator, "ffn"),
                 .qkv = try reader.get(Q8, "attn_qkv.weight", width, width + 2 * kv_width, 1),
                 .proj = try reader.get(Q8, "attn_output.weight", width, width, 1),
                 .selector = if (moe) try reader.get(f16, "ffn_gate_inp.weight", width, experts, 1) else null,
@@ -299,13 +312,13 @@ const Row = struct {
     write: Vec,
     slots: [3]usize,
     rotation: *const Rotation,
-    query: [width]f32,
 
-    // Single pass over the 4 streams computes RMS and all 8 router gates without libm calls.
+    // Single pass over the 4 streams computes RMS and all 8 router gates sequentially.
     fn mix(self: *Row, router: Router, epsilon: f32, out: *[width]f32) void {
         var sq0: Vec = @splat(0);
         var sq1: Vec = @splat(0);
         var acc: [2 * stream_count]Vec = @splat(@splat(0));
+        var w_ptr = router.weight;
         var off: usize = 0;
         while (off < stream_count * width) : (off += 8) {
             const s0: Vec = self.streams[off..][0..4].*;
@@ -313,11 +326,15 @@ const Row = struct {
             sq0 = @mulAdd(Vec, s0, s0, sq0);
             sq1 = @mulAdd(Vec, s1, s1, sq1);
             inline for (0..2 * stream_count) |g| {
-                const w0: Vec = router.weight[g * stream_count * width + off ..][0..4].*;
-                const w1: Vec = router.weight[g * stream_count * width + off + 4 ..][0..4].*;
+                const w0: Vec = w_ptr[g * 4 ..][0..4].*;
                 acc[g] = @mulAdd(Vec, s0, w0, acc[g]);
+            }
+            w_ptr += 2 * stream_count * 4;
+            inline for (0..2 * stream_count) |g| {
+                const w1: Vec = w_ptr[g * 4 ..][0..4].*;
                 acc[g] = @mulAdd(Vec, s1, w1, acc[g]);
             }
+            w_ptr += 2 * stream_count * 4;
         }
 
         const scale: Vec = @splat(1 / @sqrt(@reduce(.Add, sq0 + sq1) / (stream_count * width) + epsilon));
@@ -523,9 +540,19 @@ const Projection = struct {
     out: [*]f32,
     out_stride: usize,
     tokens: usize,
+    row_offset: usize = 0,
 
     fn execute(self: Projection, begin: usize, end: usize) void {
-        kernels.multiplyQ8Batch(self.weights, self.inputs, self.blocks, self.out, self.out_stride, self.tokens, begin, end);
+        kernels.multiplyQ8Batch(
+            self.weights,
+            self.inputs,
+            self.blocks,
+            self.out,
+            self.out_stride,
+            self.tokens,
+            self.row_offset + begin,
+            self.row_offset + end,
+        );
     }
 };
 
@@ -564,14 +591,14 @@ const StageJob = struct {
             .attn => {
                 const limit = self.state.rotations.len;
                 for (begin..end) |i| {
-                    const row = &self.state.rows[self.skip + i];
+                    const query = &self.state.qkv_out[self.skip + i];
                     const pos = self.start + self.skip + i;
                     var x: [width]f32 = undefined;
                     const scores = self.state.attn_scores[i * limit ..][0..limit];
                     inline for (0..kv_head_count) |kv_h| {
                         const q_off = kv_h * gqa_group * head_dim;
                         attentionGqa4(
-                            row.query[q_off..][0 .. gqa_group * head_dim],
+                            query[q_off..][0 .. gqa_group * head_dim],
                             self.kv + kv_h * head_dim,
                             x[q_off..][0 .. gqa_group * head_dim],
                             scores,
@@ -714,6 +741,30 @@ pub const State = struct {
         }
     }
 
+    fn projectBatchRange(
+        self: *State,
+        weights: [*]const Q8,
+        inputs: [*]const kernels.Q8Row,
+        blocks: usize,
+        out: [*]f32,
+        out_stride: usize,
+        row_begin: usize,
+        row_end: usize,
+        tokens: usize,
+        step: usize,
+    ) void {
+        const task: Projection = .{
+            .weights = weights,
+            .inputs = inputs,
+            .blocks = blocks,
+            .out = out,
+            .out_stride = out_stride,
+            .tokens = tokens,
+            .row_offset = row_begin,
+        };
+        self.pool.runSplit(row_end - row_begin, step, .{ .project = task });
+    }
+
     fn projectBatch(
         self: *State,
         weights: [*]const Q8,
@@ -724,15 +775,7 @@ pub const State = struct {
         tokens: usize,
         step: usize,
     ) void {
-        const task: Projection = .{
-            .weights = weights,
-            .inputs = inputs,
-            .blocks = blocks,
-            .out = out,
-            .out_stride = out_rows,
-            .tokens = tokens,
-        };
-        self.pool.runSplit(out_rows, step, .{ .project = task });
+        self.projectBatchRange(weights, inputs, blocks, out, out_rows, 0, out_rows, tokens, step);
     }
 
     pub fn forward(
@@ -754,6 +797,8 @@ pub const State = struct {
             if (i != 0) {
                 if (abort_cb) |cb| if (cb(abort_data)) return error.Cancelled;
             }
+            const last = i + 1 == self.weights.layers.len;
+            const skip = if (last) first -| start else 0;
             const kv = self.kv + i * self.rotations.len * 2 * kv_width;
             var job: StageJob = .{
                 .state = self,
@@ -768,13 +813,26 @@ pub const State = struct {
             };
             pending_update = false;
             self.runStage(job, count);
-            self.projectBatch(layer.qkv, self.q8.ptr, width / 32, @ptrCast(self.qkv_out.ptr), width + 2 * kv_width, count, 32);
+
+            const qkv_rows = width + 2 * kv_width;
+            if (skip == 0) {
+                self.projectBatch(layer.qkv, self.q8.ptr, width / 32, @ptrCast(self.qkv_out.ptr), qkv_rows, count, 32);
+            } else {
+                // Positions < first in the final layer only need K and V (rows width..width+2*kv_width).
+                self.projectBatchRange(layer.qkv, self.q8.ptr, width / 32, @ptrCast(self.qkv_out.ptr), qkv_rows, width, qkv_rows, count, 32);
+                if (skip < count) {
+                    self.projectBatchRange(layer.qkv, self.q8.ptr + skip, width / 32, @ptrCast(self.qkv_out.ptr + skip), qkv_rows, 0, width, count - skip, 32);
+                }
+            }
 
             for (0..count) |t| {
                 const qkv = &self.qkv_out[t];
                 const row = &self.rows[t];
-                rotate(qkv[0 .. width + kv_width], row.rotation);
-                row.query = qkv[0..width].*;
+                if (t < skip) {
+                    rotate(qkv[width .. width + kv_width], row.rotation);
+                } else {
+                    rotate(qkv[0 .. width + kv_width], row.rotation);
+                }
                 const dst = kv + 2 * kv_width * (start + t);
                 var j: usize = 0;
                 while (j < 2 * kv_width) : (j += 8) {
@@ -783,8 +841,6 @@ pub const State = struct {
                 }
             }
 
-            const last = i + 1 == self.weights.layers.len;
-            const skip = if (last) first -| start else 0;
             if (skip >= count) return;
             const active = count - skip;
             job.skip = skip;
@@ -834,17 +890,27 @@ pub const State = struct {
                         group_count += 1;
                     }
                 }
-                if (group_count == 1) {
-                    const e: usize = self.moe_groups[0].expert;
-                    self.projectBatch(layer.gate_up + e * (width / 32 * 2 * hidden), self.q8_moe.ptr, width / 32, @ptrCast(self.ff_out.ptr), 2 * hidden, active, 32);
-                    for (0..active) |k| {
-                        kernels.swigluQuantizeQ8(self.ff_out[k][0..].ptr, self.ff_out[k][hidden..].ptr, hidden / 32, &self.q8_moe[k]);
+                var small_count: usize = 0;
+                for (self.moe_groups[0..group_count]) |group| {
+                    // Fan out large expert groups across all threads to prevent straggler imbalance.
+                    if (group_count == 1 or group.count >= 4) {
+                        const off: usize = group.offset;
+                        const n: usize = group.count;
+                        const e: usize = group.expert;
+                        self.projectBatch(layer.gate_up + e * (width / 32 * 2 * hidden), self.q8_moe.ptr + off, width / 32, @ptrCast(self.ff_out.ptr + off), 2 * hidden, n, 32);
+                        for (0..n) |k| {
+                            kernels.swigluQuantizeQ8(self.ff_out[off + k][0..].ptr, self.ff_out[off + k][hidden..].ptr, hidden / 32, &self.q8_moe[off + k]);
+                        }
+                        self.projectBatch(layer.down + e * (hidden / 32 * width), self.q8_moe.ptr + off, hidden / 32, @ptrCast(self.delta_out.ptr + off), width, n, 32);
+                        for (0..n) |k| self.rows[skip + self.moe_idx[off + k]].update(&self.delta_out[off + k]);
+                    } else {
+                        self.moe_groups[small_count] = group;
+                        small_count += 1;
                     }
-                    self.projectBatch(layer.down + e * (hidden / 32 * width), self.q8_moe.ptr, hidden / 32, @ptrCast(self.delta_out.ptr), width, active, 32);
-                    for (0..active) |k| self.rows[skip + self.moe_idx[k]].update(&self.delta_out[k]);
-                } else {
+                }
+                if (small_count > 0) {
                     job.stage = .moe_expert;
-                    self.runStage(job, group_count);
+                    self.runStage(job, small_count);
                 }
             }
 
@@ -895,7 +961,6 @@ test "Row stream routing mixes, updates, and averages four streams" {
         .write = @splat(0),
         .slots = .{ 0, 0, 0 },
         .rotation = undefined,
-        .query = @splat(0),
     };
     for (0..stream_count) |s| {
         @memset(row.streams[s * width ..][0..width], @floatFromInt(s + 1));
@@ -918,6 +983,37 @@ test "Row stream routing mixes, updates, and averages four streams" {
     var avg: [width]f32 = undefined;
     row.mean(&avg);
     try testing.expectApproxEqAbs(@as(f32, 3.0), avg[0], 1e-5);
+
+    // Non-zero interleaved router weight matches reference row-major dot product.
+    var raw_w: [2 * stream_count * width * stream_count]f32 = @splat(0);
+    var packed_w: [2 * stream_count * width * stream_count]f32 = @splat(0);
+    for (0..2 * stream_count) |g| {
+        for (0..stream_count * width) |k| {
+            raw_w[g * stream_count * width + k] = @as(f32, @floatFromInt(@as(i32, @intCast((g + 1) * ((k % 7) + 1))) - 10)) * 0.01;
+        }
+    }
+    var off: usize = 0;
+    while (off < width * stream_count) : (off += 4) {
+        const group_base = (off / 4) * (2 * stream_count * 4);
+        for (0..2 * stream_count) |g| {
+            @memcpy(packed_w[group_base + g * 4 ..][0..4], raw_w[g * width * stream_count + off ..][0..4]);
+        }
+    }
+    var sq: f32 = 0;
+    for (row.streams) |v| sq += v * v;
+    const inv_rms = 1 / @sqrt(sq / (stream_count * width) + 1e-6);
+    var expected_write: [stream_count]f32 = undefined;
+    for (0..stream_count) |g| {
+        var acc: f32 = 0;
+        for (0..stream_count * width) |k| {
+            acc += row.streams[k] * raw_w[(stream_count + g) * stream_count * width + k];
+        }
+        expected_write[g] = 2 / (1 + @exp(-(acc * inv_rms)));
+    }
+    row.mix(.{ .weight = &packed_w, .bias = &bias, .norm = &unit_norm }, 1e-6, &mixed);
+    inline for (0..stream_count) |g| {
+        try testing.expectApproxEqAbs(expected_write[g], row.write[g], 1e-4);
+    }
 }
 
 test "HC4 weight loader rejects unsupported dimensions and hyperparameters" {
